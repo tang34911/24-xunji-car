@@ -1,0 +1,583 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 1 · 电机驱动与 PWM · 循迹小车拆解</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="m-motor">
+<div id="sidebar"></div>
+<button id="mobileBtn">☰</button>
+<div id="toc"></div>
+
+<main id="main">
+<div class="wrap">
+
+  <div class="topbar">
+    <div class="crumb">模块 01 / 10 · <b>执行层</b></div>
+    <div class="spacer"></div>
+    <span class="pill">motor.c</span><span class="pill gray">TIM1</span><span class="pill gray">GPIO</span>
+  </div>
+
+  <h1>电机驱动与 PWM</h1>
+  <p class="muted">让两个轮子按命令转 —— 听起来最简单，其实是全项目<b>唯一会烧硬件</b>的模块。</p>
+
+  <div class="card">
+    <h2 id="role" style="margin-top:0">1. 它到底要解决什么</h2>
+    <p>上层（PID）算出来的结果是百分数，比如"左轮 62%，右轮 48%"。这个模块负责把这个百分数变成：
+      两个方向脚的电平 + 一路 20kHz 方波的占空比。同时它必须是<b>最后一道防线</b>：无论上层发什么疯，电机都不能被烧掉。</p>
+
+    <div class="table-wrap">
+    <table>
+      <tr><th>约束</th><th>为什么</th><th>代码里的对策</th></tr>
+      <tr><td>上电时车不能窜出去</td><td>初始化顺序错一步，PWM 脚复用输出瞬间就是高电平</td><td><code>STBY</code> 第一个拉低；<code>CCR=0</code> 之后才切<code>AF_PP</code></td></tr>
+      <tr><td>TB6612 持续只有 1.2A</td><td>MG513 堵转 3.2A，堵转+满占空比 = 烧驱动</td><td><code>PWM</code> 硬上限 / 斜率 / 堵转断电（3 处）</td></tr>
+      <tr><td>电机在低占空比不转只发热</td><td>静摩擦 + 减速箱阻力，约 8% 以下无效</td><td>死区补偿 <code>Shape()</code></td></tr>
+      <tr><td>题目要求"只能前进"</td><td>后退会压线判错、可能撞人</td><td><code>MOTOR_ALLOW_REVERSE 0</code>，负命令直接归零</td></tr>
+    </table>
+    </div>
+  </div>
+
+  <h2 id="hw">2. 硬件：TB6612 怎么控制一个直流电机</h2>
+  <p>TB6612FNG 内部是两路 H 桥。每一路有三个输入：两个方向脚（IN1/IN2）和一个 PWM 脚（PWMA/PWMB），整片还有一个总使能 <code>STBY</code>。</p>
+
+  <div class="table-wrap">
+  <table>
+    <tr><th>STBY</th><th>IN1</th><th>IN2</th><th>PWM</th><th>电机状态</th><th>代码里对应</th></tr>
+    <tr><td>L</td><td>×</td><td>×</td><td>×</td><td><b>高阻，完全断电</b></td><td><code>Motor_HardOff()</code></td></tr>
+    <tr><td>H</td><td>H</td><td>L</td><td>H/L 翻转</td><td>正转（占空比 = 速度）</td><td>方向 1</td></tr>
+    <tr><td>H</td><td>L</td><td>H</td><td>H/L 翻转</td><td>反转</td><td>方向 −1（本项目禁用）</td></tr>
+    <tr><td>H</td><td>H</td><td>H</td><td>任意</td><td><b>短路制动</b>（两端短接，急刹）</td><td><code>Motor_Brake()</code></td></tr>
+    <tr><td>H</td><td>L</td><td>L</td><td>任意</td><td>自由滑行（线圈断开）</td><td>旧版的做法，滑了 600mm</td></tr>
+  </table>
+  </div>
+
+  <div class="note">
+    <b>为什么"短路制动"能刹住还不会烧驱动</b>
+    IN1=IN2=1 时电机两端被短接，转动的反电动势在电机内部形成电流，产生与转动方向相反的力矩。
+    这个电流由电机自己的动能产生，不从电池取电，TB6612 的管子只承受反电动势，所以安全。
+    代价是必须保持 <code>STBY</code> 高电平，否则输出高阻就变成滑行了 —— 代码里 <code>Motor_Brake()</code> 特意不改 STBY。
+  </div>
+
+  <h2 id="pins">3. 引脚分配</h2>
+  <div class="table-wrap">
+  <table>
+    <tr><th>信号</th><th>引脚</th><th>定时器</th><th>作用</th></tr>
+    <tr><td>PWMA</td><td>PA8</td><td>TIM1_CH1</td><td>左轮速度（占空比）</td></tr>
+    <tr><td>PWMB</td><td>PA9</td><td>TIM1_CH2</td><td>右轮速度</td></tr>
+    <tr><td>AIN1 / AIN2</td><td>PB13 / PB14</td><td>—</td><td>左轮方向</td></tr>
+    <tr><td>BIN1 / BIN2</td><td>PA4 / PA10</td><td>—</td><td>右轮方向</td></tr>
+    <tr><td>STBY</td><td>PB15</td><td>—</td><td>整片使能，高有效</td></tr>
+  </table>
+  </div>
+  <p class="small muted">注意 PB13/PB14 在别的板子上是默认的 SWD（JTAG），这里被拿去当 IO 用了 —— 因为烧录走 USB1（PA11/PA12），SWD 不用。</p>
+
+  <h2 id="manual">4. 手册依据：用哪种定时器、配哪几个寄存器</h2>
+  <p>CH32V203 的 TIM1 是<b>高级控制定时器</b>，比通用定时器多两个东西：重复计数器 RCR 和刹车/死区寄存器 BDTR。做 PWM 用它最稳。手册对应章节：</p>
+  <div class="table-wrap">
+  <table>
+    <tr><th>手册里要找的章节（CH32V20x 参考手册）</th><th>本模块用到的部分</th></tr>
+    <tr><td>高级控制定时器 TIM1</td><td>PWM 模式 1、预装载、输出使能</td></tr>
+    <tr><td>计数器与时基单元</td><td>PSC / ARR 决定 PWM 频率</td></tr>
+    <tr><td>捕获/比较模式寄存器 CHCTLR1</td><td>OC1M = 110（PWM 模式 1）。<b>不是 STM32 的 CCMR1</b></td></tr>
+    <tr><td>捕获/比较使能寄存器 CCER</td><td>CC1E / CC1P（通道使能与极性）</td></tr>
+    <tr><td>刹车和死区寄存器 BDTR</td><td><b>MOE 主输出使能</b>，高级定时器只有它开了才有输出</td></tr>
+    <tr><td>通用 IO / GPIO</td><td>GPIO_BSHR / GPIO_BCR 一次写多脚、GPIO_INDR 读输入</td></tr>
+  </table>
+  </div>
+
+  <h3 id="sec1">4.1 PWM 频率怎么算</h3>
+  <p>TIM1 挂在 APB2 上，APB2 不分频 = 96MHz。计数时钟 = 96MHz，向上数到 ARR 归零，一个周期就是 ARR+1 个计数：</p>
+  <div class="out" style="margin:12px 0">
+PWM 频率 = f_tim / ((PSC + 1) × (ARR + 1))
+
+用户想 20kHz，PSC = 0（不分频）：
+   ARR + 1 = 96 000 000 / 20 000 = 4800
+   ARR     = 4799
+
+占空比 d%（0~100）对应的比较值：
+   CCR = d/100 × (ARR + 1) = d/100 × 4800
+</div>
+
+  <div class="warn">
+    <b>为什么选 20kHz，而不是 1kHz 或 100kHz</b>
+    低于 20kHz 人耳能听见（电机会"唱歌"，比赛中很吵）；太高则 H 桥开关损耗上升、驱动发热。
+    20kHz 刚好在人耳上限（20kHz）附近，同时 TB6612 手册标称最高 100kHz，余量充足。
+  </div>
+
+  <div class="card flat">
+    <h3 style="margin-top:0" id="sec2">动手算一下</h3>
+    <div class="ctrl" style="margin:10px 0">
+      <div class="row"><label>系统主频 MHz</label><input id="clk" type="range" min="48" max="144" step="24" value="96"><span class="val" data-for="clk" data-unit="MHz"></span></div>
+      <div class="row"><label>目标 PWM kHz</label><input id="freq" type="range" min="1" max="50" step="1" value="20"><span class="val" data-for="freq" data-unit="kHz"></span></div>
+      <div class="row"><label>预分频 PSC</label><input id="psc" type="range" min="0" max="10" step="1" value="0"><span class="val" data-for="psc"></span></div>
+    </div>
+    <div class="out" id="arrOut"></div>
+  </div>
+
+  <h2 id="code">5. 代码逐段拆</h2>
+
+  <h3 id="sec3">5.1 初始化：顺序本身就是安全设计</h3>
+  <p>这段代码的顺序<b>不能换</b>。注释里写了"第一步 STBY 先输出低"，意思是：在把任何引脚交给外设之前，先让驱动器彻底断电。</p>
+  <div class="code" data-src="s-init" data-title="motor.c · Motor_Init()  第 35–89 行"></div>
+
+  <div class="steps">
+    <li><b>开时钟</b> <code>RCC_APB2PeriphClockCmd(GPIOA|GPIOB|TIM1)</code>。CH32 的所有外设默认时钟是关的，不开就写寄存器无效（读回来还是 0）。</li>
+    <li><b>STBY 先拉低再配成输出</b>。先用 <code>BCR</code> 把输出锁存器写成 0，<em>再</em>把引脚配成推挽输出 —— 这样引脚从"高阻输入"变成"输出"的那一瞬间，电平就是低。</li>
+    <li><b>四个方向脚全部拉低</b>，对应真值表里的"滑行"状态，不会转。</li>
+    <li><b>算 ARR</b>。用 <code>RCC_GetClocksFreq()</code> 读实际时钟再算，而不是硬编码 4799 —— 以后改主频不用改这里。</li>
+    <li><b>配时基和 PWM 通道</b>，此时 <code>TIM_Pulse = 0</code>，占空比 0。</li>
+    <li><b>最后才把 PA8/PA9 切成复用推挽</b>。顺序反过来，引脚会在 CCR 还没清零时输出高电平。</li>
+    <li><b><code>TIM_CtrlPWMOutputs(TIM1, ENABLE)</code></b>：写 BDTR 的 MOE 位。高级定时器不开这个，前面配得再对也没有波形 —— 这是新手最常卡住的一步。</li>
+  </div>
+
+  <div class="warn">
+    <b>最容易踩的坑：高级定时器不出波形</b>
+    通用定时器（TIM2/3/4）配好 CCR 就有输出；TIM1 必须额外 <code>TIM_CtrlPWMOutputs(TIM1, ENABLE)</code>。
+    如果你用示波器看到 PA8 一直是低电平，先查这一句。
+  </div>
+
+  <h3 id="sec4">5.2 输出整形：把"命令%"变成"实际%"</h3>
+  <p>这是整个模块最核心的函数，五层保护全在这里。它接收上一拍的输出，所以能做斜率限制。</p>
+  <div class="code" data-src="s-shape" data-title="motor.c · Shape()  第 139–167 行"></div>
+
+  <div class="table-wrap">
+  <table>
+    <tr><th>步骤</th><th>代码</th><th>目的</th></tr>
+    <tr><td>① 取限幅与斜率</td><td><code>Clamp(g_par.pwm_lim, 0, PWM_LIMIT_CEIL)</code></td><td>蓝牙改参数也只能到 95%，改不出 100%</td></tr>
+    <tr><td>② 禁反转</td><td><code>if (cmd &lt; 0) cmd = 0</code></td><td>题目只许前进</td></tr>
+    <tr><td>③ 死区补偿</td><td><code>out = dead + (lim-dead)*mag/lim</code></td><td>命令 1% 也要映射到 8% 才转得动；同时保证 100% 仍映射到 lim</td></tr>
+    <tr><td>④ 斜率限制</td><td><code>out &gt; prev + slew</code></td><td>只限制"变大"；减小立即生效（保护优先）</td></tr>
+    <tr><td>⑤ 换向归零</td><td>符号变化先输出 0 一拍</td><td>H 桥瞬间反向 = 大电流冲击</td></tr>
+  </table>
+  </div>
+
+  <div class="card flat">
+    <h3 style="margin-top:0" id="sec5">死区补偿曲线（拖滑块看形状变化）</h3>
+    <div class="ctrl">
+      <div class="row"><label>PWM 限幅 lim</label><input id="sLim" type="range" min="10" max="95" step="1" value="80"><span class="val" data-for="sLim" data-unit="%"></span></div>
+      <div class="row"><label>死区 dead</label><input id="sDead" type="range" min="0" max="30" step="1" value="8"><span class="val" data-for="sDead" data-unit="%"></span></div>
+      <div class="row"><label>命令 cmd</label><input id="sCmd" type="range" min="0" max="100" step="1" value="50"><span class="val" data-for="sCmd" data-unit="%"></span></div>
+    </div>
+    <div class="fig">
+      <canvas id="shapeCv" data-h="230"></canvas>
+      <div class="cap">横轴 = PID 给的命令 %，纵轴 = 实际写进 CCR 的 %</div>
+    </div>
+    <div class="out" id="shapeOut"></div>
+  </div>
+
+  <h3 id="sec6">5.3 把百分比写进寄存器</h3>
+  <div class="code" data-src="s-apply" data-title="motor.c · Apply()  第 169–199 行"></div>
+  <p><code>ccr = mag * (s_arr + 1) / 100</code> 就是第 4.1 节的公式。方向只在实际变化时才写引脚（<code>dir != s_dir_l</code>），避免每 10ms 都翻转一次 IO。</p>
+
+  <h3 id="sec7">5.4 三个"立刻停"</h3>
+  <div class="code" data-src="s-off" data-title="motor.c · Motor_HardOff / Motor_Brake / Motor_Set"></div>
+  <p><code>Motor_HardOff()</code> 只写寄存器和 IO，<b>不调用任何库函数、不依赖中断</b>，所以可以在 <code>HardFault_Handler</code> 和看门狗超时里直接调用 —— 见 <code>ch32v20x_it.c</code> 和 <code>timer.c</code> 的心跳保护。</p>
+
+  <h2 id="write">6. 你自己怎么写这个模块（从空文件开始）</h2>
+  <p>不要一上来就抄完整代码。按下面 7 步做，每一步都能独立验证。</p>
+
+  <div class="steps">
+    <li><b>先让 STBY 高低可控</b><br>
+      只写 <code>GPIO_Init</code> + 一个 <code>Motor_Enable(1/0)</code>。用万用表量 PB15 电压。此时电机应该能听到"咔"一下被锁住的声音（H 桥使能了）。
+    </li>
+    <li><b>把方向配成前进</b><br>
+      手写 <code>AIN1=0,AIN2=1</code>，STBY 拉高，PWM 脚直接给高电平（先不管 PWM）。轮子应该全速转。转反了就对调这两行。
+    </li>
+    <li><b>出 50% 方波</b><br>
+      配 TIM1：PSC=0、ARR=4799、PWM1 模式、<code>CCR=2400</code>、最后别忘了 <code>TIM_CtrlPWMOutputs</code>。
+      示波器/逻辑分析仪看 PA8，应该是 20kHz、50%。
+    </li>
+    <li><b>封装成百分比</b><br>
+      写 <code>Motor_Set(float l, float r)</code>，内部 <code>ccr = pct*(ARR+1)/100</code>。给 20%、50%、80% 看转速是否递增。
+    </li>
+    <li><b>加限幅和禁反转</b><br>
+      发 <code>-50</code> 和 <code>300</code>，都应该是 0 和 lim。写成 <code>Shape()</code> 里的第 ①② 步。
+    </li>
+    <li><b>加死区和斜率</b><br>
+      这是"手感"来源：死区让 1% 也能转，斜率让起步不打滑。参数从 <code>board.h</code> 读，方便后面蓝牙调。
+    </li>
+    <li><b>加刹车和硬关断</b><br>
+      写 <code>Motor_Brake()</code>（IN1=IN2=1）和 <code>Motor_HardOff()</code>（STBY=0），并在 <code>HardFault_Handler</code> 里调用一次。
+    </li>
+  </div>
+
+  <h3 id="sec8">填空练习</h3>
+  <p>下面这份骨架把关键行挖空了。先自己填，再展开对答案。</p>
+  <div class="code" data-src="s-ex" data-title="练习 · motor_ex.c"></div>
+  <details>
+    <summary>展开参考答案</summary>
+    <div class="code" data-src="s-ex-ans" data-title="参考答案"></div>
+  </details>
+
+  <h2 id="test">7. 怎么验证它真的对了</h2>
+  <ul class="checks">
+    <li><input type="checkbox" id="c1"><label for="c1">上电瞬间两个轮子不动（STBY 拉低生效）</label></li>
+    <li><input type="checkbox" id="c2"><label for="c2">发车后两轮都<b>向前</b>转（反了 → 对调该电机两根线，或改 <code>L_FWD_*</code>）</label></li>
+    <li><input type="checkbox" id="c3"><label for="c3">用 <code>MT:30</code> 命令架空测试：PWM 30%，两轮都转、编码器有计数</label></li>
+    <li><input type="checkbox" id="c4"><label for="c4">PWM 给 0 时电机立刻停（不是慢慢滑）</label></li>
+    <li><input type="checkbox" id="c5"><label for="c5">堵住轮子 400ms，串口打印 <code>!! FAULT 2 STALL</code> 并断电</label></li>
+    <li><input type="checkbox" id="c6"><label for="c6">示波器看 PA8：20kHz，占空比随命令线性变化</label></li>
+  </ul>
+
+  <h2 id="pit">8. 踩过的坑</h2>
+  <div class="table-wrap">
+  <table>
+    <tr><th>现象</th><th>原因</th><th>这段代码怎么解决的</th></tr>
+    <tr><td>上电就窜出去</td><td>先配了 AF_PP 再清 CCR</td><td>先 STBY 低 + CCR=0，最后才切复用</td></tr>
+    <tr><td>PA8 一直低，没有波形</td><td>高级定时器没开 MOE</td><td><code>TIM_CtrlPWMOutputs(TIM1, ENABLE)</code></td></tr>
+    <tr><td>低速轮子只嗡嗡响不转</td><td>命令落在死区里</td><td><code>Shape()</code> 死区补偿</td></tr>
+    <tr><td>起步抬头、打滑</td><td>命令 0→80% 一步跳变</td><td>斜率限制 4%/10ms（0→80 需 200ms）</td></tr>
+    <tr><td>停车后滑行 600mm 冲出场地</td><td>PWM=0 是"滑行"不是"刹车"</td><td><code>Motor_Brake()</code> 短路制动</td></tr>
+    <tr><td>驱动板发烫甚至烧</td><td>堵转时还在满占空比</td><td>限幅 80% + 堵转 400ms 断电 + 心跳保护</td></tr>
+  </table>
+  </div>
+
+  <h2 id="ext">9. 换一套驱动会怎样</h2>
+  <p>如果换成 DRV8833 或 L298N，只有 <code>Apply()</code> 和真值表要改，<code>Shape()</code> 那一层完全不用动 —— 因为它处理的是"百分比"这个抽象量，不关心硬件。
+    这就是为什么要把逻辑和硬件操作分成 <code>Shape()</code>（纯计算，好测）和 <code>Apply()</code>（碰寄存器，难测）两个函数。</p>
+  <div class="tip">
+    <b>写代码的一条通则</b>
+    凡是"跟硬件无关的决策"都抽成纯函数，凡是"直接碰寄存器"的都压到最后。这样你 90% 的代码在电脑上就能想清楚，不用每次烧板子试。
+  </div>
+
+  <div class="card flat">
+    <h3 style="margin-top:0" id="sec9">下一步</h3>
+    <p class="small">电机能转了，但你不知道它转多快。下一节 <a href="m-encoder.html">编码器测速</a> 解决"我怎么知道自己走了多远"，这是速度环和所有到点判断的基础。</p>
+  </div>
+
+</div>
+</main>
+
+<!-- ==================== 代码源 ==================== -->
+<script type="text/plain" id="s-init">
+void Motor_Init(void)
+{
+    GPIO_InitTypeDef g = {0};
+    TIM_TimeBaseInitTypeDef tb = {0};
+    TIM_OCInitTypeDef oc = {0};
+    RCC_ClocksTypeDef clk;
+
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA | RCC_APB2Periph_GPIOB |
+                           RCC_APB2Periph_TIM1, ENABLE);
+
+    /* ★ 第一步: STBY 先输出低, 再配其它脚 -> 上电过程中电机绝不会动 */
+    PIN_STBY_PORT->BCR = PIN_STBY;
+    g.GPIO_Speed = GPIO_Speed_10MHz;
+    g.GPIO_Mode  = GPIO_Mode_Out_PP;
+    g.GPIO_Pin   = PIN_STBY;  GPIO_Init(PIN_STBY_PORT, &g);
+    s_enabled = 0;
+
+    /* 方向脚全部拉低 (= 停止) */
+    PIN_AIN1_PORT->BCR = PIN_AIN1; PIN_AIN2_PORT->BCR = PIN_AIN2;
+    PIN_BIN1_PORT->BCR = PIN_BIN1; PIN_BIN2_PORT->BCR = PIN_BIN2;
+    g.GPIO_Pin = PIN_AIN1; GPIO_Init(PIN_AIN1_PORT, &g);
+    g.GPIO_Pin = PIN_AIN2; GPIO_Init(PIN_AIN2_PORT, &g);
+    g.GPIO_Pin = PIN_BIN1; GPIO_Init(PIN_BIN1_PORT, &g);
+    g.GPIO_Pin = PIN_BIN2; GPIO_Init(PIN_BIN2_PORT, &g);
+
+    /* TIM1 时钟 = PCLK2 (APB2 不分频) */
+    RCC_GetClocksFreq(&clk);
+    s_arr = (uint16_t)(clk.PCLK2_Frequency / 20000UL - 1);    /* 96MHz -> 4799 -> 20kHz */
+
+    tb.TIM_Prescaler         = 0;
+    tb.TIM_Period            = s_arr;
+    tb.TIM_CounterMode       = TIM_CounterMode_Up;
+    tb.TIM_ClockDivision     = TIM_CKD_DIV1;
+    tb.TIM_RepetitionCounter = 0;
+    TIM_TimeBaseInit(TIM1, &tb);
+
+    oc.TIM_OCMode      = TIM_OCMode_PWM1;
+    oc.TIM_OutputState = TIM_OutputState_Enable;
+    oc.TIM_Pulse       = 0;                     /* 占空比 0 起步 */
+    oc.TIM_OCPolarity  = TIM_OCPolarity_High;
+    oc.TIM_OCIdleState = TIM_OCIdleState_Reset;
+    TIM_OC1Init(TIM1, &oc);
+    TIM_OC2Init(TIM1, &oc);
+    TIM_OC1PreloadConfig(TIM1, TIM_OCPreload_Enable);
+    TIM_OC2PreloadConfig(TIM1, TIM_OCPreload_Enable);
+    TIM_ARRPreloadConfig(TIM1, ENABLE);
+
+    /* CCR 已是 0, 这时才把 PA8/PA9 切成复用输出 */
+    g.GPIO_Mode = GPIO_Mode_AF_PP;
+    g.GPIO_Pin  = PIN_PWMA; GPIO_Init(PIN_PWMA_PORT, &g);
+    g.GPIO_Pin  = PIN_PWMB; GPIO_Init(PIN_PWMB_PORT, &g);
+
+    TIM_CtrlPWMOutputs(TIM1, ENABLE);           /* 高级定时器必须开 MOE */
+    TIM_Cmd(TIM1, ENABLE);
+}
+</script>
+
+<script type="text/plain" id="s-shape">
+/* 一个轮子: 命令 % -> 限幅/死区/斜率 -> 实际输出 % */
+static float Shape(float cmd, float prev, float dead)
+{
+    float lim  = Clamp(g_par.pwm_lim, 0.0f, PWM_LIMIT_CEIL);
+    float slew = Clamp(g_par.slew, 0.5f, 20.0f);
+    float mag, out;
+
+    dead = Clamp(dead, 0.0f, DEAD_MAX);
+    if (dead > lim) dead = lim;
+
+#if !MOTOR_ALLOW_REVERSE
+    if (cmd < 0.0f) cmd = 0.0f;
+#endif
+    cmd = Clamp(cmd, -lim, lim);
+    mag = (cmd < 0.0f) ? -cmd : cmd;
+
+    /* 死区补偿: (0, lim] 线性映射到 [dead, lim]; 太小的命令直接给 0 */
+    if (mag < PWM_MIN_OUT) out = 0.0f;
+    else out = dead + (lim - dead) * mag / ((lim > 0.0f) ? lim : 1.0f);
+    if (cmd < 0.0f) out = -out;
+
+    /* 斜率: 只限制 "绝对值变大", 减小立即生效 (保护优先) */
+    if (out > 0.0f && prev >= 0.0f && out > prev + slew) out = prev + slew;
+    if (out < 0.0f && prev <= 0.0f && out < prev - slew) out = prev - slew;
+    /* 换向: 先回 0 一个周期 */
+    if ((out > 0.0f && prev < 0.0f) || (out < 0.0f && prev > 0.0f)) out = 0.0f;
+
+    return Clamp(out, -lim, lim);
+}
+</script>
+
+<script type="text/plain" id="s-apply">
+static void Apply(uint8_t left, float out)
+{
+    int8_t dir = (out > 0.0f) ? 1 : ((out < 0.0f) ? -1 : 0);
+    float  mag = (out < 0.0f) ? -out : out;
+    uint16_t ccr = (uint16_t)(mag * (float)(s_arr + 1) / 100.0f);
+
+    if (ccr > s_arr) ccr = s_arr;
+
+    if (left)
+    {
+        if (dir != s_dir_l && dir != 0)
+        {
+            uint8_t fwd = (dir > 0);
+            PinWrite(PIN_AIN1_PORT, PIN_AIN1, fwd ? L_FWD_IN1 : !L_FWD_IN1);
+            PinWrite(PIN_AIN2_PORT, PIN_AIN2, fwd ? L_FWD_IN2 : !L_FWD_IN2);
+            s_dir_l = dir;
+        }
+        TIM1->CH1CVR = ccr;
+    }
+    else
+    {
+        if (dir != s_dir_r && dir != 0)
+        {
+            uint8_t fwd = (dir > 0);
+            PinWrite(PIN_BIN1_PORT, PIN_BIN1, fwd ? R_FWD_IN1 : !R_FWD_IN1);
+            PinWrite(PIN_BIN2_PORT, PIN_BIN2, fwd ? R_FWD_IN2 : !R_FWD_IN2);
+            s_dir_r = dir;
+        }
+        TIM1->CH2CVR = ccr;
+    }
+}
+</script>
+
+<script type="text/plain" id="s-off">
+/* 立刻断电: PWM=0 + STBY=0 + 方向脚全低. 只写寄存器, 异常里也能调 */
+void Motor_HardOff(void)
+{
+    TIM1->CH1CVR = 0;
+    TIM1->CH2CVR = 0;
+    PIN_STBY_PORT->BCR = PIN_STBY;
+    PIN_AIN1_PORT->BCR = PIN_AIN1; PIN_AIN2_PORT->BCR = PIN_AIN2;
+    PIN_BIN1_PORT->BCR = PIN_BIN1; PIN_BIN2_PORT->BCR = PIN_BIN2;
+    s_dir_l = s_dir_r = 0;
+    s_braking = 0;
+    s_enabled = 0;
+    s_out_l = s_out_r = 0.0f;
+}
+
+/* 短路制动: IN1=IN2=1 -> 电机两端短接, 反电动势制动. STBY 必须保持高 */
+void Motor_Brake(void)
+{
+    TIM1->CH1CVR = 0;
+    TIM1->CH2CVR = 0;
+    PIN_AIN1_PORT->BSHR = PIN_AIN1; PIN_AIN2_PORT->BSHR = PIN_AIN2;
+    PIN_BIN1_PORT->BSHR = PIN_BIN1; PIN_BIN2_PORT->BSHR = PIN_BIN2;
+    s_dir_l = s_dir_r = 0;
+    s_out_l = s_out_r = 0.0f;
+    s_braking = 1;
+}
+
+void Motor_Set(float left_pct, float right_pct)
+{
+    if (!s_enabled)                      /* 没使能就什么都不给 */
+    {
+        TIM1->CH1CVR = 0;
+        TIM1->CH2CVR = 0;
+        s_out_l = s_out_r = 0.0f;
+        return;
+    }
+    if (s_braking)                       /* 刹车状态下给命令 -> 自动解除刹车 */
+    {
+        if (left_pct < PWM_MIN_OUT && right_pct < PWM_MIN_OUT) return;
+        s_braking = 0;
+    }
+    s_out_l = Shape(left_pct,  s_out_l, g_par.dead_l);
+    s_out_r = Shape(right_pct, s_out_r, g_par.dead_r);
+    Apply(1, s_out_l);
+    Apply(0, s_out_r);
+}
+</script>
+
+<script type="text/plain" id="s-ex">
+/* 练习: 只填 TODO, 其余别改 */
+static uint16_t s_arr = 4799;
+static float    s_out_l = 0, s_out_r = 0;
+
+void Motor_Init(void)
+{
+    GPIO_InitTypeDef g = {0};
+    TIM_TimeBaseInitTypeDef tb = {0};
+    TIM_OCInitTypeDef oc = {0};
+    RCC_ClocksTypeDef clk;
+
+    /* TODO 1: 开 GPIOA / GPIOB / TIM1 时钟 */
+
+    /* TODO 2: 先让 STBY 输出低电平 (先写 BCR, 再 GPIO_Init) */
+
+    /* TODO 3: 方向脚配成推挽输出并拉低 */
+
+    /* TODO 4: 读 PCLK2, 算出 20kHz 对应的 ARR */
+
+    /* TODO 5: 时基 PSC=0, ARR=s_arr, 向上计数 */
+
+    /* TODO 6: CH1/CH2 配 PWM1 模式, 初始 Pulse=0 */
+
+    /* TODO 7: ARR 和 CCR 预装载使能 */
+
+    /* TODO 8: 这时才把 PA8/PA9 切成 GPIO_Mode_AF_PP */
+
+    /* TODO 9: 开主输出 (MOE) 并启动 TIM1 */
+}
+
+static void Apply(uint8_t left, float pct)
+{
+    /* TODO 10: pct(0~100) -> CCR 并写进 CH1CVR / CH2CVR */
+}
+</script>
+
+<script type="text/plain" id="s-ex-ans">
+void Motor_Init(void)
+{
+    GPIO_InitTypeDef g = {0};
+    TIM_TimeBaseInitTypeDef tb = {0};
+    TIM_OCInitTypeDef oc = {0};
+    RCC_ClocksTypeDef clk;
+
+    /* 1 */
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA | RCC_APB2Periph_GPIOB |
+                           RCC_APB2Periph_TIM1, ENABLE);
+
+    /* 2 */
+    PIN_STBY_PORT->BCR = PIN_STBY;
+    g.GPIO_Speed = GPIO_Speed_10MHz;
+    g.GPIO_Mode  = GPIO_Mode_Out_PP;
+    g.GPIO_Pin   = PIN_STBY;  GPIO_Init(PIN_STBY_PORT, &g);
+
+    /* 3 */
+    PIN_AIN1_PORT->BCR = PIN_AIN1; PIN_AIN2_PORT->BCR = PIN_AIN2;
+    PIN_BIN1_PORT->BCR = PIN_BIN1; PIN_BIN2_PORT->BCR = PIN_BIN2;
+    g.GPIO_Pin = PIN_AIN1; GPIO_Init(PIN_AIN1_PORT, &g);
+    g.GPIO_Pin = PIN_AIN2; GPIO_Init(PIN_AIN2_PORT, &g);
+    g.GPIO_Pin = PIN_BIN1; GPIO_Init(PIN_BIN1_PORT, &g);
+    g.GPIO_Pin = PIN_BIN2; GPIO_Init(PIN_BIN2_PORT, &g);
+
+    /* 4 */
+    RCC_GetClocksFreq(&clk);
+    s_arr = (uint16_t)(clk.PCLK2_Frequency / 20000UL - 1);
+
+    /* 5 */
+    tb.TIM_Prescaler         = 0;
+    tb.TIM_Period            = s_arr;
+    tb.TIM_CounterMode       = TIM_CounterMode_Up;
+    tb.TIM_ClockDivision     = TIM_CKD_DIV1;
+    tb.TIM_RepetitionCounter = 0;
+    TIM_TimeBaseInit(TIM1, &tb);
+
+    /* 6 */
+    oc.TIM_OCMode      = TIM_OCMode_PWM1;
+    oc.TIM_OutputState = TIM_OutputState_Enable;
+    oc.TIM_Pulse       = 0;
+    oc.TIM_OCPolarity  = TIM_OCPolarity_High;
+    oc.TIM_OCIdleState = TIM_OCIdleState_Reset;
+    TIM_OC1Init(TIM1, &oc);
+    TIM_OC2Init(TIM1, &oc);
+
+    /* 7 */
+    TIM_OC1PreloadConfig(TIM1, TIM_OCPreload_Enable);
+    TIM_OC2PreloadConfig(TIM1, TIM_OCPreload_Enable);
+    TIM_ARRPreloadConfig(TIM1, ENABLE);
+
+    /* 8 */
+    g.GPIO_Mode = GPIO_Mode_AF_PP;
+    g.GPIO_Pin  = PIN_PWMA; GPIO_Init(PIN_PWMA_PORT, &g);
+    g.GPIO_Pin  = PIN_PWMB; GPIO_Init(PIN_PWMB_PORT, &g);
+
+    /* 9 */
+    TIM_CtrlPWMOutputs(TIM1, ENABLE);
+    TIM_Cmd(TIM1, ENABLE);
+}
+
+static void Apply(uint8_t left, float pct)
+{
+    uint16_t ccr = (uint16_t)(pct * (float)(s_arr + 1) / 100.0f);
+    if (ccr > s_arr) ccr = s_arr;
+    if (left) TIM1->CH1CVR = ccr;
+    else      TIM1->CH2CVR = ccr;
+}
+</script>
+
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  var $=Site.$;
+  // ARR 计算器
+  function calcArr(){
+    var clk=+$('#clk').value, f=+$('#freq').value, psc=+$('#psc').value;
+    var arr=Math.round(clk*1e6/(f*1e3)/(psc+1))-1;
+    $('#arrOut').innerHTML=
+      '<span class="k">PSC</span> = '+psc+'   <span class="k">ARR</span> = <b>'+arr+'</b>\n'+
+      '<span class="k">实际频率</span> = '+ (clk*1e6/((psc+1)*(arr+1))/1000).toFixed(3) +' kHz\n'+
+      '<span class="k">CCR(50%)</span> = '+Math.round((arr+1)/2)+'   <span class="k">分辨率</span> = '+
+      (100/(arr+1)).toFixed(4)+' %/LSB';
+  }
+  ['clk','freq','psc'].forEach(function(id){ Site.on(id, calcArr); });
+
+  // Shape 曲线
+  function shape(cmd, lim, dead){
+    if(cmd>lim) cmd=lim;
+    if(cmd<0) cmd=0;
+    if(cmd<0.5) return 0;
+    return dead+(lim-dead)*cmd/lim;
+  }
+  var plot;
+  function drawShape(){
+    var lim=+$('#sLim').value, dead=+$('#sDead').value, cmd=+$('#sCmd').value;
+    if(dead>lim) dead=lim;
+    var pts=[],v;
+    for(var c=0;c<=100;c+=0.5){ v=shape(c,lim,dead); pts.push([c,v]); }
+    plot=Site.Plot('shapeCv',{
+      xmin:0,xmax:100,ymin:0,ymax:100,
+      xlabel:'命令 %',ylabel:'输出 %',
+      hlines:[{y:lim,color:'#fb7185',label:'限幅 '+lim+'%'}],
+      series:[
+        {pts:[[0,0],[100,100]],color:'#334155',dash:[5,5],width:1.5},
+        {pts:pts,color:'#38bdf8',width:2.5,fill:'rgba(56,189,248,.18)'}
+      ]
+    });
+    var out=shape(cmd,lim,dead);
+    $('#shapeOut').innerHTML=
+      '<span class="k">命令</span> '+cmd+' %  →  <b>死区补偿后 '+out.toFixed(2)+' %</b>\n'+
+      '<span class="k">写入 CCR</span> = '+Math.round(out*4800/100)+'  (ARR+1 = 4800)\n'+
+      '<span class="k">斜率限制</span> 每 10ms 最多变 4 %，从 0 到 '+lim+'% 需要 '+
+      Math.ceil(lim/4)+' 拍 = '+(Math.ceil(lim/4)*10)+' ms';
+  }
+  ['sLim','sDead','sCmd'].forEach(function(id){ Site.on(id, drawShape); });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,974 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>控制与几何速查 · 循迹小车拆解</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="theory">
+<div id="sidebar"></div>
+<button id="mobileBtn">☰</button>
+<div id="toc"></div>
+
+<main id="main">
+<div class="wrap">
+
+  <div class="topbar">
+    <div class="crumb">速查 · <b>数学与控制</b></div>
+    <div class="spacer"></div>
+    <span class="pill">运动学</span><span class="pill gray">PID</span><span class="pill gray">几何</span>
+  </div>
+
+  <h1>控制与几何速查</h1>
+  <p class="muted">全站的公式手册。这里不给"结论表"，每条公式都从头推一遍 —— 因为调参时你要判断的是
+     "这个数该往大调还是往小调"，那只能从公式里看出来，背结论没用。</p>
+
+  <div class="card">
+    <h2 id="role" style="margin-top:0">1. 它到底要解决什么</h2>
+    <p>整套车只回答三个问题，每个问题对应一组公式。这一页就是把它们连起来：</p>
+    <div class="table-wrap">
+    <table>
+      <tr><th>问题</th><th>公式</th><th>代码里在哪</th><th>本页</th></tr>
+      <tr><td>车怎么动</td><td><code>v=(vl+vr)/2</code>、<code>ω=(vr−vl)/W</code></td><td><code>control.c</code> 差速分配</td><td>2.1 / 5.3</td></tr>
+      <tr><td>走了多远</td><td><code>ds = Δcount · πD/CPR</code></td><td><code>encoder.c</code> <code>Encoder_Update()</code></td><td>5.1</td></tr>
+      <tr><td>现在在哪</td><td>中点法位姿积分</td><td><code>track.c</code> <code>Pose_Update()</code></td><td>5.2</td></tr>
+      <tr><td>偏了多少</td><td>灰度质心 → 横向偏差 mm</td><td><code>gray.c</code> <code>Gray_Update()</code></td><td>5.5</td></tr>
+      <tr><td>往哪打方向</td><td>PID + 曲率前馈 + LOS</td><td><code>control.c</code> <code>RunStep()</code></td><td>5.4 ~ 5.8</td></tr>
+      <tr><td>弯有多大</td><td>πR、√(W²+(2R)²)、asin(L/R)</td><td><code>track.c</code> <code>AddLine()</code> / <code>ArcExitYaw()</code></td><td>5.9</td></tr>
+    </table>
+    </div>
+
+    <h3 id="sec1">符号约定（后面全用这一套）</h3>
+    <div class="table-wrap">
+    <table>
+      <tr><th>符号</th><th>含义</th><th>单位</th><th>本项目取值 / 出处</th></tr>
+      <tr><td><code>v</code></td><td>车中心线速度</td><td>mm/s</td><td>题 3 实测 80% 档约 400</td></tr>
+      <tr><td><code>ω</code></td><td>车体角速度，<b>右转为正</b></td><td>rad/s</td><td>输出限幅 ±3</td></tr>
+      <tr><td><code>vl</code> <code>vr</code></td><td>左 / 右轮线速度</td><td>mm/s</td><td>只能 ≥ 0（不允许倒车）</td></tr>
+      <tr><td><code>W</code></td><td>轮距（两轮接地点中心距）</td><td>mm</td><td><code>WHEEL_BASE_MM</code> = 112.5</td></tr>
+      <tr><td><code>D</code></td><td>轮径</td><td>mm</td><td><code>DEF_WHEEL_D</code> = 65</td></tr>
+      <tr><td><code>CPR</code></td><td>轮子转一圈的计数（4 倍频后）</td><td>count</td><td>1560</td></tr>
+      <tr><td><code>dt</code></td><td>控制周期</td><td>s</td><td>0.01（TIM4 的 1ms 节拍分频）</td></tr>
+      <tr><td><code>e</code></td><td>横向偏差（灰度质心）</td><td>mm</td><td>±60</td></tr>
+      <tr><td><code>R</code></td><td>转弯半径</td><td>mm</td><td><code>R = v/ω</code>；赛道弧半径 360</td></tr>
+      <tr><td><code>L</code></td><td>探头到轮轴的距离（ahead）</td><td>mm</td><td>100</td></tr>
+    </table>
+    </div>
+
+    <div class="note">
+      <b>只有一个坐标约定，全站统一</b>
+      x 向右（A→B），y 向下（A→D），航向 <code>yaw</code>：0 = 朝 +x，<b>右转为正</b>。
+      因为 y 轴向下，"yaw 增大"在屏幕上是顺时针，正好就是右转 —— 这一个选择让全项目少写了无数个负号。
+    </div>
+  </div>
+
+  <h2 id="model">2. 几何/数学模型</h2>
+
+  <h3 id="sec2">2.1 一辆车，两个轮子，一个瞬心</h3>
+  <p>差速车没有转向机构，它靠左右轮的速度差转弯。某一瞬间，车体上所有点的速度都可以看成
+     "绕某一点转动" —— 这一点叫瞬心 ICR（instantaneous center of rotation）。</p>
+  <p>设右转，瞬心在车的右侧距离 <code>R</code> 处。左右轮到瞬心的距离分别是 <code>R+W/2</code> 和 <code>R−W/2</code>；
+     刚体绕瞬心的角速度是 <code>ω</code>，所以轮子的线速度 = ω × 距离：</p>
+  <div class="out" style="margin:12px 0">
+vl = ω·(R + W/2)          （左轮，离瞬心远，所以快）
+vr = ω·(R − W/2)          （右轮，离瞬心近，所以慢）
+v  = ω·R                  （车中心到瞬心的距离就是 R）
+
+正解（已知两轮求车）：
+  (1) + (2) 再除 2   ⇒   v = (vl + vr)/2
+  (1) − (2)          ⇒   vl − vr = ω·W   ⇒   <b>ω = (vr − vl)/W</b>
+</div>
+  <p>反解（已知车求两轮）就是解这个二元一次方程组：</p>
+  <div class="out" style="margin:12px 0">
+vl = v + ω·W/2
+vr = v − ω·W/2
+</div>
+  <p>量纲检查：<code>ω[rad/s] × W/2[mm] = mm/s</code>，和 v 同量纲，可以直接加。这一步检查很重要 ——
+     单位对不上，说明系数里少了或多了 2π、60、1000 这类东西。</p>
+
+  <div class="card flat">
+    <h3 style="margin-top:0" id="sec3">俯视小车：转多快、哪条轮快</h3>
+    <p class="small">拖动滑块改 <code>v</code> 和 <code>ω</code>，看两轮速度、瞬心位置和转弯半径怎么变。
+      当内轮被算成负数时，会显示钳位之后的结果。</p>
+    <div class="ctrl">
+      <div class="row"><label>车速 v</label><input id="kV" type="range" min="0" max="500" step="10" value="300"><span class="val" data-for="kV" data-unit=" mm/s"></span></div>
+      <div class="row"><label>角速度 ω</label><input id="kW" type="range" min="-3" max="3" step="0.1" value="0.9"><span class="val" data-for="kW" data-dec="1" data-unit=" rad/s"></span></div>
+    </div>
+    <div class="fig">
+      <canvas id="carCv" data-h="300"></canvas>
+      <div class="cap">俯视：车头朝右（+x），y 向下。<b>右转</b>时瞬心在车的下方（+y 一侧），左轮在外圈、走得快</div>
+    </div>
+    <div class="out" id="carOut"></div>
+  </div>
+
+  <h3 id="sec4">2.2 "只前进"钳位：推移到底推的是什么</h3>
+  <p>题目要求车只能往前走。当 <code>ω</code> 很大、<code>v</code> 很小时，反解会算出负的内轮速度 —— 内轮要倒转，
+     而驱动和规则都不允许。代码这么处理：</p>
+  <div class="out" style="margin:12px 0">
+if (s_tr &lt; 0) { s_tl -= s_tr; s_tr = 0; }     /* 右轮要倒转: 两个轮速同时加上 |s_tr| */
+if (s_tl &lt; 0) { s_tr -= s_tl; s_tl = 0; }     /* 左轮要倒转: 反过来推 */
+</div>
+  <p>这叫<b>推移</b>：把两个轮速同时加同一个量，推到内轮刚好为 0 为止。加的量正好是 <code>−vr</code>。
+     推移之后发生了什么，严格算一遍（设 <code>vr &lt; 0</code>）：</p>
+  <div class="out" style="margin:12px 0">
+差： vl' − vr' = (vl − vr) − 0 = vl − vr        <b>不变</b>
+和： vl' + vr' = vl − vr                        <b>变了</b>
+
+⇒ ω' = (vr' − vl')/W = (vr − vl)/W = ω          <b>角速度一点没变</b>
+⇒ v' = (vl' + vr')/2 = (vl − vr)/2              <b>中心速度变大了</b>
+⇒ R' = v'/ω' = W/2                              <b>半径被钉在 W/2</b>
+</div>
+  <div class="warn">
+    <b>"推移保持转弯半径不变"这句话是不准确的</b>
+    推移保住的只有 <b>ω（转得多快）</b>。半径 <code>R=v/ω</code> 一定会变成 <code>W/2</code>，
+    也就是车绕内轮转 —— 这是差速车物理上能做到的最紧的弯。你要求 <code>R &lt; W/2</code> 本来就不可能，
+    钳位做的事是"把做不到的要求换成能做到的最接近的那个"。
+    <br>本项目 W = 112.5mm，所以最紧的弯半径是 56mm；赛道弧是 360mm，远大于它，正常情况下根本碰不到钳位。
+    钳位只在"车已经跑偏、环在猛打方向"的瞬间才起作用 —— 它保证那一瞬间车不会因为"内轮要倒转"而卡住。
+  </div>
+
+  <h2 id="flow">3. 结构与数据流</h2>
+  <div class="flow">
+    <span class="b">编码器 CNT</span><i>→</i><span class="b">Δcount × πD/CPR</span><i>→</i><span class="b">dl / dr</span><i>→</i>
+    <span class="b">一阶低通</span><i>→</i><span class="b">vl / vr</span><i>→</i><span class="b">v、ω（正解）</span>
+  </div>
+  <div class="flow">
+    <span class="b">灰度 8 路黑度</span><i>→</i><span class="b">质心 pos（mm）</span><i>→</i><span class="b">PD</span><i>→</i>
+    <span class="b">+ 曲率前馈 ω_ff</span><i>→</i><span class="b">ω_cmd</span><i>→</i><span class="b">反解 vl/vr</span><i>→</i>
+    <span class="b">钳位</span><i>→</i><span class="b">速度环 PI</span><i>→</i><span class="b">PWM</span>
+  </div>
+  <p>两条链路在"ω"这里汇合：灰度环决定<b>要转多快</b>，差速反解决定<b>两个轮子各给多少</b>。
+     中间夹着一个速度环，负责让"命令的 mm/s"变成"实际的 mm/s"。</p>
+
+  <div class="table-wrap">
+  <table>
+    <tr><th>公式</th><th>代码位置（真实行号）</th><th>注意点</th></tr>
+    <tr><td><code>mm/count = πD/CPR</code></td><td><code>encoder.c</code> 第 60–61 行</td><td>左右轮分开算，两个电机减速比不一样</td></tr>
+    <tr><td>一阶低通</td><td><code>encoder.c</code> 第 81–82 行</td><td><code>α=0.5</code>，等效时间常数 20ms</td></tr>
+    <tr><td>中点法位姿</td><td><code>track.c</code> 第 79–87 行</td><td>用 <code>yaw + ω·dt/2</code> 算位移</td></tr>
+    <tr><td>差速反解 + 钳位</td><td><code>control.c</code> 第 539–544 行</td><td>推移，不是缩放</td></tr>
+    <tr><td>曲率前馈缩放</td><td><code>control.c</code> 第 400–408 行</td><td>按<b>实际</b>车速再乘一次比</td></tr>
+    <tr><td>PID 离散 + 抗饱和</td><td><code>pid.c</code> 第 28–56 行</td><td>第一拍不算 D；饱和时不积分</td></tr>
+    <tr><td>航向 / 循线切换</td><td><code>control.c</code> 第 509–522 行</td><td>两种误差源，同一套 ω 输出</td></tr>
+  </table>
+  </div>
+
+  <h2 id="basis">4. 依据（手册/理论）</h2>
+  <div class="table-wrap">
+  <table>
+    <tr><th>依据</th><th>内容</th><th>用在本页哪一节</th></tr>
+    <tr><td>刚体平面运动</td><td>任意瞬间可视为绕瞬心转动，<code>v = ω·r</code></td><td>2.1 差速正解 / 反解</td></tr>
+    <tr><td>非完整约束</td><td>轮子不能侧滑 ⇒ 后轴速度方向 = 车身方向</td><td>5.5 循线闭环、5.9 出弧 δ</td></tr>
+    <tr><td>采样系统</td><td>离散化误差与 <code>dt</code> 成正比；微分对噪声放大 <code>1/dt</code></td><td>5.2 欧拉 vs 中点、5.7 PID</td></tr>
+    <tr><td>位置式 PID / 前向差分</td><td><code>I += Ki·e·dt</code>、<code>D = (e−e₋₁)/dt</code></td><td>5.7</td></tr>
+    <tr><td>条件积分抗饱和</td><td>输出饱和且误差同向时冻结积分</td><td>5.7、6.5</td></tr>
+    <tr><td>pure pursuit / LOS</td><td>瞄准前视点，误差趋于 0 的几何证明</td><td>5.8</td></tr>
+    <tr><td>编码器 4 倍频</td><td>TI1/TI2 双沿计数 ⇒ 每转计数 ×4</td><td>5.1</td></tr>
+    <tr><td>陀螺零偏</td><td>角速度积分会累积成角度误差，必须在线估</td><td>5.2、5.10 坑</td></tr>
+  </table>
+  </div>
+  <p class="small muted">手册方面：CH32V20x 参考手册里"定时器 → 编码器接口模式"这一节（TI1/TI2 计数、输入滤波 ICF）
+     是 5.1 的硬件依据；ADC 是 12 位（0~4095），灰度黑度归一化就建立在它上面。除此之外，这一页的公式都不来自手册 ——
+     手册管外设，数学管车。</p>
+
+  <h2 id="math">5. 关键公式推导</h2>
+
+  <h3 id="sec5">5.1 编码器 → 位移 → 速度</h3>
+  <p>轮子转一圈走 <code>πD</code>，一圈有 <code>CPR</code> 个计数，所以每个计数对应：</p>
+  <div class="out" style="margin:12px 0">
+mm/count = πD / CPR = 3.1416 × 65 / 1560 = <b>0.13090 mm/count</b>
+ds = Δcount × mm/count
+v_raw = ds / dt
+</div>
+  <p>CPR = 1560 是怎么来的：电机尾部的霍尔编码器 13 线，定时器的 TI12 模式对 A/B 两相的上升+下降沿都计数（4 倍频），
+     减速箱 30:1 —— 13 × 4 × 30 = 1560。注意这是<b>轮子</b>一圈的计数，不是电机轴一圈。</p>
+  <p><b>量化噪声</b>：10ms 周期、400mm/s 时车轮走 4mm = 30.6 个计数，计数的 ±0.5 误差对应
+     <code>±0.065mm</code>，换算成速度就是 <code>±6.5mm/s</code>。速度越快、周期越短，相对噪声越大 ——
+     这就是为什么速度必须滤波，而位置（累计计数）几乎不用滤。</p>
+  <p><b>低通</b>：代码是 <code>y += α(x − y)</code>，α = 0.5。展开一下就能看出它等效于一个一阶惯性环节：</p>
+  <div class="out" style="margin:12px 0">
+y[k] = (1−α)·y[k−1] + α·x[k]      ⇒ 时间常数 τ = dt/α = 10ms/0.5 = 20ms
+截止频率 f_c = 1/(2πτ) ≈ 8 Hz
+</div>
+  <p>为什么是 0.5 而不是 0.2：α 越小越平滑，但相位滞后 <code>τ</code> 越大。控制周期是 10ms，
+     速度环本身就在 20Hz 量级上工作，滤波器滞后 50ms（α=0.2）会直接把相位裕度吃光；
+     α=1 等于不滤波，PWM 耦合进来的毛刺会直接冲进 PID 的 D 项。0.5 是"能滤掉毛刺、又不拖慢环"的折中。</p>
+
+  <h3 id="sec6">5.2 位姿积分：欧拉法 vs 中点法</h3>
+  <p>车每 10ms 走一小步 <code>ds</code>、转 <code>dθ</code>。要把它累加成位置，有两种写法：</p>
+  <div class="out" style="margin:12px 0">
+欧拉：x += ds·cos(yaw);  y += ds·sin(yaw);  yaw += dθ     ← 用步<b>首</b>航向
+中点：m = yaw + dθ/2;    x += ds·cos(m);    y += ds·sin(m);  yaw += dθ   ← 用步<b>中</b>航向
+</div>
+  <p>设一段总转角 θ 的圆弧，分成 N 步，每步转 dθ。用复数写（<code>e^{iθ}</code> 表示方向）：</p>
+  <div class="out" style="margin:12px 0">
+S_E = Σ ds·e^{i·k·dθ}     = R·dθ·e^{i(θ/2 − dθ/2)}·sin(θ/2)/sin(dθ/2)
+S_M = Σ ds·e^{i(k+½)dθ}   = R·dθ·e^{i·θ/2}·sin(θ/2)/sin(dθ/2)
+真值 = 2R·sin(θ/2)·e^{iθ/2}
+
+用 dθ/(2sin(dθ/2)) ≈ 1 + dθ²/24：
+  中点法 = 真值 × (1 + dθ²/24)     ← 只剩二阶的径向缩放，<b>方向完全正确</b>
+  欧拉法 = 中点法 × e^{−i·dθ/2}    ← 多一个半拍的相位滞后
+</div>
+  <p>所以 <b>在恒定曲率下中点法是精确的</b>，欧拉法的误差 = 弦长 × dθ/2。走 1m 转 180°
+     （弧长 1000mm ⇒ R = 1000/π = 318.3mm，弦长 636.6mm）：</p>
+  <div class="table-wrap">
+  <table>
+    <tr><th>控制周期</th><th>ds</th><th>dθ</th><th>欧拉法终点误差</th><th>中点法</th></tr>
+    <tr><td>5ms</td><td>1.5mm</td><td>0.27°</td><td>1.5mm</td><td>0.001mm</td></tr>
+    <tr><td>10ms</td><td>3.0mm</td><td>0.54°</td><td>3.0mm</td><td>0.002mm</td></tr>
+    <tr><td>20ms</td><td>6.0mm</td><td>1.08°</td><td>6.0mm</td><td>0.009mm</td></tr>
+    <tr><td>50ms</td><td>15mm</td><td>2.70°</td><td>15.1mm</td><td>0.06mm</td></tr>
+  </table>
+  </div>
+
+  <div class="card flat">
+    <h3 style="margin-top:0" id="sec7">误差曲线：走 1m、转 180°</h3>
+    <div class="ctrl">
+      <div class="row"><label>控制周期 dt</label><input id="pDt" type="range" min="5" max="60" step="5" value="10"><span class="val" data-for="pDt" data-unit=" ms"></span></div>
+    </div>
+    <div class="fig">
+      <canvas id="poseCv" data-h="250"></canvas>
+      <div class="cap">纵轴 = 当前位置到"理想圆弧上同一弧长那一点"的距离（沿着路比，不掺时间）</div>
+    </div>
+    <div class="out" id="poseOut"></div>
+  </div>
+
+  <div class="ok">
+    <b>但真正让位姿漂掉的不是积分方法</b>
+    3mm 是"假设轮子绝对对称、陀螺绝对没零偏"的账。实际大头是：
+    轮径标定误差 1% ⇒ 每米 10mm；左右轮不一致 0.5% ⇒ 每米 5mm；陀螺零偏 0.5°/s ⇒ 20 秒偏 10°，
+    1m 直线上就是 173mm。所以工程上"中点法 + 出弧用几何清零"比"把 dt 从 10ms 降到 5ms"有用得多。
+  </div>
+
+  <h3 id="sec8">5.3 航向误差为什么要归一化到 [−π, π]</h3>
+  <p>位姿里的 <code>yaw</code> 是<b>连续累加</b>的（可能是 7.3 rad，也可能是 −12 rad），
+     而目标航向来自几何计算，落在 (−π, π]。两者直接相减，可能差出整整 2π：</p>
+  <div class="out" style="margin:12px 0">
+yaw = 350°, 目标 = 10°   ⇒   目标 − yaw = −340°
+  环以为要往左转 340°（绕远路，还要跨过障碍），其实只要往右转 20°。
+归一化：e = ((目标 − yaw + π) mod 2π) − π  ⇒  +20°   ← 只要转 20°
+</div>
+  <p>为什么要先 <code>+π</code> 再 <code>mod</code> 再 <code>−π</code>：C 的 <code>fmod</code> 保留被除数的符号，
+     负数取模会得到负数。<code>(x + π)</code> 先把区间挪到 [0, 2π)，取模之后再挪回来，就得到
+     标准的 (−π, π]。代码里为了不链接 libm，用的是 <code>while</code>：</p>
+  <div class="out" style="margin:12px 0">
+while (a &gt;  PI) a -= 2π;
+while (a &lt; -PI) a += 2π;
+</div>
+  <p>角度只会差一两圈，<code>while</code> 最多转一两次，比 <code>fmod</code> 快，也不用链接数学库。
+     但这也意味着：如果 yaw 累加出了几百圈还没处理，这个 <code>while</code> 会转几百次 —— 所以
+     <code>yaw</code> 的累加必须有别的机制兜住（比如每圈在出弧时用几何值 snap 一次）。</p>
+
+  <h3 id="sec9">5.4 门控积分（gating）：为什么大误差时反而不积分</h3>
+  <p>位置式 PID 的积分项是 <code>I += Ki·e·dt</code>。它的问题是：误差大的时候，I 会一直涨到限幅
+     <code>i_max</code>；等误差变小、需要它退出来时，它要花 <code>i_max/(Ki·e)</code> 的时间 —— 这段时间里
+     车已经冲过头了。</p>
+  <p>门控的思路很土但有效：<b>误差超过阈值时，这一拍不积分</b>。因为大误差时 P 项已经足够（甚至已经饱和），
+     积分除了添乱没别的作用。代码里是：</p>
+  <div class="out" style="margin:12px 0">
+if (|e| &lt; HEAD_GATE)  I += Ki·e·dt;      /* HEAD_GATE = 5°, 约 0.087 rad */
+</div>
+  <p>真正起作用的场景：发车时车头偏了 20°，头几秒航向环的 P 输出一直在打满，
+     等车头快转到位（误差 &lt; 5°），积分才开始工作，把稳态误差磨掉。
+     如果没有门控，这 20° 的误差会在几秒内把 I 攒满，然后必然超调十几度。</p>
+  <p>这个稳态误差是实打实量出来的：<code>board.h</code> 里记着"只有 P 时，直线航向稳定偏 <b>+1.5°</b>，
+     1m 就偏 <b>26mm</b>，到 D 点已经擦边"。<code>tan(1.5°)×1000 = 26.2mm</code> —— 对得上。
+     所以 <code>HEAD_KI = 3.0</code> 不是可有可无的装饰，它是把这一两度磨掉的唯一手段。</p>
+  <p>更通用的两种做法是 <b>clamping</b>（输出饱和时停止积分，见 5.7）和 <b>back-calculation</b>（把饱和量与积分项做差反馈）。
+     门控是它们的简化版：不看输出饱不饱和，只看误差大不大。</p>
+
+  <h3 id="sec10">5.5 循线环：从灰度到角速度，量纲怎么对上</h3>
+  <p>8 路灰度给出每路的"黑度" <code>b_i ∈ [0,1]</code>（白=0，黑=1），加权质心就是黑线相对车头中心的位置：</p>
+  <div class="out" style="margin:12px 0">
+x_i = (i − 3.5) · pitch            i = 0..7，pitch = 12mm  ⇒ x ∈ [−42, +42]
+pos = Σ(b_i · x_i) / Σ b_i        单位 mm，正 = 线在右边
+</div>
+  <p>然后是 PD：<code>ω = Kp·pos + Kd·dpos/dt</code>。量纲：ω 是 rad/s，pos 是 mm，
+     所以 <b>Kp 的单位是 (rad/s)/mm</b>，Kd 是 (rad/s)/(mm/s)。这不是"无量纲的增益"，
+     它的数值大小直接对应物理意义：</p>
+  <div class="out" style="margin:12px 0">
+Kp = 0.03 (rad/s)/mm  ⇒  偏 10mm 就产生 0.3 rad/s 的角速度
+在 v = 300mm/s 时，0.3 rad/s 对应的转弯半径 R = v/ω = 1000mm
+即："偏了 1cm，用 1 米的半径慢慢修回来" —— 这就是 0.03 这个数的物理含义
+</div>
+  <p><b>闭环有多快</b>：非完整约束下横向速度 ≈ <code>v·ψ</code>，而 <code>ψ̇ = ω = Kp·e</code>，取 <code>e = −y</code>：</p>
+  <div class="out" style="margin:12px 0">
+ÿ = v·ψ̇ = −v·Kp·y    ⇒    ωn = √(v·Kp) = √(300 × 0.03) = 3.0 rad/s（周期 2.1s）
+这是个无阻尼的二阶系统 ⇒ 必须靠 Kd 提供阻尼，否则一定来回摆。
+</div>
+  <p>Kp 不能无限加大：ωn 变大以后，采样延迟（灰度 10ms + 一阶滤波 + 电机响应）带来的相位滞后会追上它。
+     经验上 <code>ωn &lt; 1/(10·dt)</code>，即 10ms 采样时 ωn 别超过 10 rad/s。</p>
+
+  <h3 id="sec11">5.6 曲率前馈：ω_ff = v/R 是怎么来的</h3>
+  <p>纯几何，一步就够。走半径 R 的圆，弧长 <code>s = R·θ</code>，两边对时间求导：</p>
+  <div class="out" style="margin:12px 0">
+ṡ = R·θ̇   ⇒   v = R·ω   ⇒   <b>ω = v/R</b>
+</div>
+  <p>量纲：<code>mm/s ÷ mm = 1/s = rad/s</code>，对上了。代入赛道弧：v=300、R=360 ⇒ ω_ff = 0.833 rad/s = 47.7°/s。
+     转完 180° 需要 3.77s，而弧长 1131mm ÷ 300mm/s = 3.77s —— 两个算法必须对得上，对不上就是哪里错了。</p>
+  <p><b>为什么还要按实际车速再缩放一次</b>：<code>track.c</code> 算前馈时用的是参数里的 <code>v_arc</code>，
+     但实际车速会随速度档（80%/100%）、加减速斜坡、电池电压变化。假假设切到 60% 档（实际速度只有 <code>v_arc</code> 的 0.6 倍），
+     而前馈还按 <code>v_arc</code> 给，那么 <code>ω_ff</code> 就大了 1.67 倍，车会往圆里切 —— 切进去以后灰度把偏差报出来，
+     PD 再去纠，等于"前馈和反馈打架"。所以 <code>ArcFF()</code> 用<b>当前实际速度</b>再乘一次比例。</p>
+
+  <h3 id="sec12">5.7 PID 离散化：从连续式到差分式</h3>
+  <div class="out" style="margin:12px 0">
+连续：u(t) = Kp·e(t) + Ki·∫e dt + Kd·de/dt
+离散：I += Ki·e·dt
+      D  = (e − e_prev)/dt
+      u  = Kp·e + I + Kd·D
+</div>
+  <p><b>dt 的影响</b>：<code>D</code> 项把误差的变化率放大 <code>1/dt</code> 倍。同样的噪声（比如 ±0.5mm 的位置抖动），
+     在 dt=10ms 时会产生 <code>0.5/0.01 = 50 mm/s</code> 的"假速度"，乘上 Kd 直接进执行机构。
+     所以本项目给 D 加了一阶低通（<code>d_lpf</code>），并且原始 PID 里第一拍不算 D（否则 <code>e_prev = 0</code>，
+     起步瞬间 D = e/dt 是一个巨大的尖峰）。</p>
+  <p><b>抗饱和</b>：先算"如果积分推进去，输出会不会饱和"，会饱和就<b>回滚这一拍积分</b>：</p>
+  <div class="out" style="margin:12px 0">
+i_new = clamp(I + Ki·e·dt, i_max)
+out   = Kp·e + i_new + Kd·D
+if (out &gt; out_max 且 e &gt; 0) 或 (out &lt; −out_max 且 e &lt; 0):
+        不采纳 i_new（用旧的 I 重算 out）     ← 饱和且还想往外推 ⇒ 冻结积分
+否则:   I = i_new
+</div>
+  <p>为什么必须这么做：电机已经满占空比时，环其实"开环"了 —— 再怎么积分，车也不会更快。
+     但积分会一直涨，等车到了目标，这个巨大的 I 要好几秒才退得掉，表现为"冲过头再慢慢退回来"。
+     这就是抗饱和要解决的唯一问题。</p>
+
+  <h3 id="sec13">5.8 LOS 制导：为什么它天生收敛</h3>
+  <p>直线段没有线可循，只能用航向 + 里程自己开。LOS（line of sight）的做法是：在轨迹上找车的投影点，
+     往前量 <code>L</code> 得到一个目标点 T，然后<b>让车头对准 T</b>。</p>
+  <div class="out" style="margin:12px 0">
+e = 横向偏差（车在轨迹右边为正）
+车到 T 的向量 = (L, −e)            ⇒  方位角 = atan2(−e, L)
+航向误差 err = 方位角 − yaw ≈ −e/L − ψ        （小角度）
+ω = Kp·err
+运动学： ė = v·sin ψ ≈ v·ψ ，  ψ̇ = ω
+⇒ ë = v·ψ̇ = −(v·Kp/L)·e − Kp·ė
+⇒ ωn = √(v·Kp/L) ，  ζ = Kp/(2·ωn) = ½·√(Kp·L/v)
+</div>
+  <p>关键在 <code>ë = −ωn²·e</code> 这一项：<b>横向偏差产生一个指向 0 的加速度</b>，这是"刚度"，
+     所以不需要积分项也能收敛 —— 这就是"天生收敛"。同时误差里天然带着 <code>−ψ</code>，
+     所以 P 项本身就是有阻尼的，不需要额外的 D。</p>
+  <div class="table-wrap">
+  <table>
+    <tr><th>参数</th><th>变大时</th><th>为什么会这样（公式）</th></tr>
+    <tr><td>前视 <code>L</code></td><td>更稳、更慢、越不过冲</td><td><code>ωn∝1/√L</code>，<code>ζ∝√L</code></td></tr>
+    <tr><td>车速 <code>v</code></td><td>收敛更快但更容易摆</td><td><code>ωn∝√v</code>，<code>ζ∝1/√v</code></td></tr>
+    <tr><td>增益 <code>Kp</code></td><td>更快；线性模型里阻尼比也变大</td><td><code>ωn∝√Kp</code>，<code>ζ=½√(Kp·L/v)∝√Kp</code>。真正的上限不是阻尼，是采样延迟</td></tr>
+  </table>
+  </div>
+  <p>所以"高速要加大前视"不是经验，是 <code>ζ ∝ 1/√v</code> 逼出来的：速度翻倍，阻尼掉到 0.7 倍，
+     必须靠加大 L 补回来。<code>hkp=4.0</code>、<code>los=150</code>、<code>v=400</code> 时
+     ωn=3.27 rad/s、ζ=0.61，过冲约 9% —— 这是个调得不错的组合。</p>
+
+  <h3 id="sec14">5.9 几何常数与标定</h3>
+  <div class="out" style="margin:12px 0">
+弧长            = πR                              = 1130.97mm（探头路径）
+对角线          = √(W² + (2R)²)                    = 1232.23mm
+对角线与水平夹角 = atan(2R/W)                       = 35.75°
+轮轴走的弧半径  = √(R² − L²)                        = 345.83mm   ⇒ 轮轴弧长 1086.46mm
+出弧航向偏差    = asin(L/R)                         = 16.13°
+</div>
+  <p><b>δ = asin(L/R) 的来历</b>：探头 P 在半径 R 的圆上，轮轴 A 在它正后方 L 处。车绕圈时 A 走的是同心内圆
+     （半径 <code>a = √(R²−L²)</code>），车身方向切于这个内圆。而 <code>P = A + L·u</code>，
+     把 <code>A</code> 写成 <code>a·e^{iθ}</code> 就能看出：车身方向和 P 点切线的夹角正是
+     <code>atan(L/a) = asin(L/R)</code>。推导细节见 <b>模块 8 · 赛道几何与位姿</b> 第 5.5 节。</p>
+  <p><b>AIM 内收的几何解释</b>：直线终点就落在圆上。车若有 e 的横向偏差，探头就可能从圆外"擦过去"，一帧都碰不到线。
+     把终点沿"终点→圆心"方向挪 <code>aim</code>，强制车头在离圆心 <code>R−aim</code> 处就进圆内，
+     之后必然从圆内往外穿过黑线 —— 只要穿过，灰度就一定看得见。</p>
+
+  <div class="card flat">
+    <h3 style="margin-top:0" id="sec15">公式计算器：换一组场地参数会怎样</h3>
+    <p class="small">改 FW（A→B 距离）、FR（弧半径）、L（探头到轮轴），下面所有几何量立刻跟着变。
+      内收 aim 固定 50mm。</p>
+    <div class="ctrl">
+      <div class="row"><label>FW 场地宽</label><input id="cFW" type="range" min="600" max="1400" step="20" value="1000"><span class="val" data-for="cFW" data-unit=" mm"></span></div>
+      <div class="row"><label>FR 弧半径</label><input id="cFR" type="range" min="250" max="450" step="10" value="360"><span class="val" data-for="cFR" data-unit=" mm"></span></div>
+      <div class="row"><label>L 探头前置</label><input id="cL" type="range" min="40" max="180" step="5" value="100"><span class="val" data-for="cL" data-unit=" mm"></span></div>
+    </div>
+    <div class="fig">
+      <canvas id="calcCv" data-h="380"></canvas>
+      <div class="cap">题 3 的路线：两条对角线 + 两段半圆弧。粉点 = AIM 内收之后的端点</div>
+    </div>
+    <div class="out" id="calcOut"></div>
+  </div>
+
+  <h2 id="code">6. 代码逐段拆</h2>
+
+  <h3 id="sec16">6.1 编码器：从计数到毫米，再到速度</h3>
+  <div class="code" data-src="snip-mm" data-title="encoder.c · Encoder_MmPerCountL/R()  第 59–61 行"></div>
+  <p>MG513P30：编码器 13 线 × 定时器 4 倍频 × 减速比 30 = <b>1560</b>。左右两个宏现在都填 1560
+     （<code>board.h</code> 的注释写了"左右相同"），但接口坚持做成两个函数 —— 同一批电机标称 30:1，
+     实测可能 29.6:1 和 30.4:1，一旦发现左右不一致，只需要改一个数，不用动代码逻辑。</p>
+  <div class="code" data-src="snip-enc" data-title="encoder.c · Encoder_Update()  第 63–83 行"></div>
+  <div class="steps">
+    <li><b><code>(int16_t)(cl − s_prev_l)</code></b>：用 16 位有符号的减法，<b>自动处理计数器回绕</b>。
+        CNT 是 16 位的，65535 再加 1 变成 0，直接相减得到 1（而不是 −65535）—— 这是补码的性质，不用写 if。</li>
+    <li><b><code>* ENC_DIR_L</code></b>：某一个轮子的 A/B 相接反了，就在这一处乘 −1。改接线不如改这里。</li>
+    <li><b><code>s_dl = nl * kl</code></b>：计数 × mm/count。注意 <code>dl</code> 是<b>本周期</b>的位移，
+        <code>s_total_l</code> 是累计 —— 位姿用前者，里程统计用后者。</li>
+    <li><b><code>if (dt &lt; 0.001f) dt = 0.001f;</code></b>：防除零。调度抖动导致 dt=0 时，除出来是 inf，
+        这个 inf 会污染后面所有的积分。</li>
+    <li><b><code>s_vl += 0.5*(s_raw_vl − s_vl)</code></b>：一阶低通（5.1 节算过，τ=20ms）。
+        注意滤波只加在<b>速度</b>上，位移 <code>dl/dr</code> 是原始值 —— 位移绝不能滤，滤了就把里程滤少了。</li>
+  </div>
+
+  <h3 id="sec17">6.2 位姿积分</h3>
+  <div class="code" data-src="snip-pose" data-title="track.c · Pose_Update()  第 79–87 行"></div>
+  <p>就是 5.2 节的中点法。<code>ds = 0.5*(dl+dr)</code> 是车中心走的距离，<code>mid</code> 是半步之后的航向。
+     整段代码只有 5 行有效语句，但它是全项目所有"我知道自己在哪"的来源。</p>
+
+  <h3 id="sec18">6.3 差速反解与"只前进"钳位</h3>
+  <div class="code" data-src="snip-diff" data-title="control.c · RunStep() 差速分配  第 538–544 行"></div>
+  <div class="steps">
+    <li><b><code>0.5f * WHEEL_BASE_MM</code></b>：W/2 = 56.25，乘 <code>s_omega</code> 就是"左右轮的差速分量"。
+        写成 <code>s_v + d</code> 和 <code>s_v − d</code>，比写两次乘法清楚。</li>
+    <li><b>两次钳位</b>：先修右轮、再修左轮。理论上不会两个同时为负（因为 v ≥ 0），
+        但留两道保险不花什么代价。</li>
+    <li><b><code>s_tl -= s_tr</code></b>：这就是 2.2 节的推移。<b>加的是同一个量</b>，所以差不变、ω 不变。</li>
+    <li><b>为什么不用"按比例缩放"</b>：缩放会同时降低 v，车变慢、时间不够；推移让车在同样的转向速率下跑得更快。
+        代价是半径被钉在 W/2（见 2.2 的推导）。</li>
+  </div>
+
+  <h3 id="sec19">6.4 曲率前馈的二次缩放</h3>
+  <div class="code" data-src="snip-ff" data-title="control.c · ArcFF()  第 400–408 行"></div>
+  <p><code>track.c</code> 给的是按 <code>v_arc</code>（注释里叫 VA）算的前馈，这里是按<b>当前实际车速</b>再乘一次比例：
+     <code>s_v / g-&gt;v_ref</code>，也就是"实际跑到了目标速度的百分之几"。比例夹在 <code>[0, 2]</code>，
+     原因见下面。</p>
+  <p class="small muted">两个细节：<code>g-&gt;v_ref &lt; 1.0f</code> 时直接返回 0 —— 目标速度几乎是 0（车停着或刚发车），
+     前馈没有意义，给了反而让车在起步时乱转。比例项夹在 <code>[0, 2]</code>：实际速度被推着走、超过目标两倍时，
+     前馈也不再放大了，免得一个异常的 <code>s_v</code> 把方向打死。</p>
+
+  <h3 id="sec20">6.5 PID：离散化、第一拍、抗饱和</h3>
+  <div class="code" data-src="snip-pid" data-title="pid.c · PID_Update()  第 28–56 行"></div>
+  <div class="steps">
+    <li><b><code>if (dt &lt; 1e-4f) dt = 1e-4f;</code></b>：又是防除零。D 项里 <code>/dt</code> 一旦遇到 0 就是 inf。</li>
+    <li><b><code>p->first ? 0 : (e − prev_e)/dt</code></b>：第一拍不算 D。这是 5.7 节说的"起步尖峰"。
+        少了这一行，每次发车车都会先抖一下。</li>
+    <li><b><code>p->d += p->d_lpf*(raw_d − p->d)</code></b>：微分项自己再滤一次。D 对噪声最敏感，
+        给它单独一个低通是很常见的做法（<code>d_lpf=1</code> 就是不滤）。</li>
+    <li><b><code>i_new = Clamp(p->i + ki*e*dt, i_max)</code></b>：先算<b>候选</b>积分值，不直接写回。
+        这样下面才有"回滚"的余地。</li>
+    <li><b>抗饱和那段 if</b>：饱和且误差还在往外推 ⇒ 用旧 I 重算输出（等于这一拍不积分）。
+        注意它是<b>逐拍</b>判断的，不是"饱和就永久冻结"。</li>
+    <li><b><code>p->out = Clamp(out, out_max)</code></b>：最后再夹一次。前面已经保证不越界，这里是兜底。</li>
+  </div>
+
+  <h3 id="sec21">6.6 航向环与循线环：两种误差源，同一种输出</h3>
+  <div class="code" data-src="snip-head" data-title="control.c · RunStep() 航向环 / 循线环  第 509–522 行"></div>
+  <p>两段代码的输出都是 <code>s_omega</code>，所以后面的差速分配、速度环完全不用知道现在在直线还是弧上。
+     这是这个项目分层做得最好的一处。</p>
+  <div class="table-wrap">
+  <table>
+    <tr><th></th><th>航向环（直线）</th><th>循线环（弧）</th></tr>
+    <tr><td>误差来源</td><td><code>e = 目标航向 − yaw</code>（rad）</td><td><code>e = Gray_Pos()</code>（mm）</td></tr>
+    <tr><td>单位</td><td>rad ⇒ Kp 是 1/s（相当于 ωn）</td><td>mm ⇒ Kp 是 (rad/s)/mm</td></tr>
+    <tr><td>前馈</td><td>无（直线曲率为 0）</td><td><code>omega_ff</code></td></tr>
+    <tr><td>积分</td><td>有（门控，5°）</td><td>一般关掉（前馈已经承担了稳态）</td></tr>
+    <tr><td>为什么不能互换</td><td colspan="2">量纲不同！同一组 Kp/Kd 换到另一个环上，等同于把增益改了 1000 倍</td></tr>
+  </table>
+  </div>
+
+  <h2 id="write">7. 你自己怎么写</h2>
+  <p>这一页的内容不是"看会"的，是"推会"的。下面 8 步，每一步都在纸上或串口里能验证：</p>
+  <div class="steps">
+    <li><b>先量 W、D、CPR 三个数</b><br>
+      W：两轮接地点中心距（不是车宽）。D：卡尺量轮子外径，或者用"推 10 圈量总长 ÷ 10π"反推（更准）。
+      CPR：让轮子转 10 圈，读总计数 ÷ 10。三个数错了，后面所有公式都在算一个错的车。</li>
+    <li><b>用推车验证 mm/count</b><br>
+      写个 <code>DIST</code> 命令打印累计里程，推着车走 2m（地上画线），看读数。误差 &gt; 1% 就回去改 D。
+      这一步不需要上电、不需要写控制。</li>
+    <li><b>验证正解</b><br>
+      架起车（轮子离地），命令左右轮各 200mm/s，读回的 v 应该是 200、ω≈0；命令左 300 右 100，
+      v 应该是 200、ω 应该是 (100−300)/112.5 = −1.78 rad/s。<b>符号</b>最容易错，一定要对着实际转向核对。</li>
+    <li><b>验证反解 + 钳位</b><br>
+      给 v=100、ω=3，算出来的 vr = 100 − 168.75 = −68.75 &lt; 0，看钳位之后是不是 (337.5, 0)，
+      以及车是不是绕右轮转（在地上放张纸，看右轮是不是几乎不动）。</li>
+    <li><b>验证位姿积分</b><br>
+      推着车走一个半径已知的圆（用绳子绑住车尾，人站圆心），走一圈看 <code>dist</code> 和 <code>yaw</code>：
+      dist 应该 = 2πR，yaw 应该 = 2π。这一步能同时验证编码器和陀螺。</li>
+    <li><b>标定陀螺零偏</b><br>
+      车静止 30 秒，把 <code>dyaw/dt</code> 的平均值当零偏减掉。静止时 <code>yaw</code> 漂移应 &lt; 1°/30s，
+      否则后面的航向环怎么调都不稳。</li>
+    <li><b>先只有 P 的循线</b><br>
+      把 Kd、Ki、前馈全设 0，只留 Kp。从 0.01 开始慢慢加，加到车能沿线走但明显左右摆 —— 记住这个 Kp，
+      它就是你系统的临界增益，实际用 0.5~0.7 倍。</li>
+    <li><b>再加 D 和前馈</b><br>
+      D 从 0 开始加，加到不摆为止。前馈最后加：加上之后你应该看到"车贴着内圈走"的现象消失，
+      而不是"车突然变稳"。如果加了前馈反而更差，说明前馈的符号错了（<code>turn</code> 的符号）。</li>
+  </div>
+
+  <h2 id="ex">8. 练习</h2>
+
+  <h3 id="sec22">练习 1（推导）</h3>
+  <p>用瞬心法推两件事：(1) 右转时 <code>vl</code> 和 <code>vr</code> 哪个大？(2) 由此确认
+     <code>ω = (vl − vr)/W</code> 的符号和"右转为正"一致。然后再回答：为什么反解必须写成
+     <code>vl = v + ωW/2</code>，写成减号会怎样？</p>
+  <details>
+    <summary>展开参考答案</summary>
+    <p>(1) 右转，瞬心在车的右侧距离 R。左轮到瞬心的距离是 <code>R + W/2</code>，右轮是 <code>R − W/2</code>；
+       刚体绕瞬心转，线速度 = ω × 距离，所以 <code>vl = ω(R+W/2)</code>、<code>vr = ω(R−W/2)</code> ⇒
+       <b>左轮快</b>（外圈）。</p>
+    <p>(2) 两式相减：<code>vl − vr = ωW</code> ⇒ <code>ω = (vl − vr)/W</code>。
+       <code>ω &gt; 0</code>（右转）⇔ <code>vl &gt; vr</code>，和"左轮快 = 右转"完全一致，符号自洽。</p>
+    <p>(3) 反解：两式相加除 2 得 <code>v = (vl+vr)/2</code>，相减得 <code>ωW</code>，代回去就得到
+       <code>vl = v + ωW/2</code>、<code>vr = v − ωW/2</code> —— <b>正号必须给左轮</b>。
+       如果写成 <code>vl = v − ωW/2</code>，正的 ω 会让左轮变慢、右轮变快 ⇒ 车左转，
+       而跟踪环以为自己在右转 ⇒ 误差越修越大 ⇒ 正反馈，一给就满舵。</p>
+    <div class="note" style="margin-top:10px">
+      <b>顺带说清楚一件事</b>：本项目并没有反过来"从两轮速度算 ω"的代码 —— 位姿里的 <code>dyaw</code> 来自陀螺，
+      角度来自跟踪环。<code>ω = (vl−vr)/W</code> 只出现在推导和自检里（比如架起来核对一下）。
+      所以真正会写错的只有反解那一处，而它错了的表现就是上面那条：车往反方向打舵。
+    </div>
+    <div class="note" style="margin-top:10px">
+      <b>怎么快速自检</b>：把车架起来，命令一个正的 ω，看左轮是不是比右轮快。是 ⇒ 约定一致；
+      不是 ⇒ 要么反解写反了，要么电机接反了（<code>ENC_DIR_L/R</code>），先别动 PID。
+    </div>
+  </details>
+
+  <h3 id="sec23">练习 2（算一个数）</h3>
+  <p>W=112.5、v=350、要求转弯半径 R=250mm。求 ω、vl、vr，并判断会不会触发钳位。
+     如果会，钳位之后实际的 R 是多少？</p>
+  <details>
+    <summary>展开参考答案</summary>
+    <p><code>ω = v/R = 350/250 = 1.4 rad/s</code>（右转，所以为正）。</p>
+    <p><code>vl = v + ωW/2 = 350 + 1.4×56.25 = 350 + 78.75 = 428.75</code><br>
+       <code>vr = v − ωW/2 = 350 − 78.75 = 271.25</code></p>
+    <p>两个都是正的，<b>不会触发钳位</b>。因为 R=250mm 远大于最紧半径 W/2=56.25mm。</p>
+    <p>什么时候会触发：<code>vr &lt; 0 ⇒ v &lt; ωW/2 ⇒ R = v/ω &lt; W/2</code>。
+       也就是说，只有要求半径小于 56.25mm 时才会钳位 —— 这个半径在 350mm/s 时对应 <code>ω &gt; 6.2 rad/s</code>，
+       而 ω 的输出限幅是 ±3，所以实际上<b>永远碰不到</b>。
+       （限幅 3 rad/s + v=350 ⇒ 最紧半径 117mm，仍然大于 56.25mm。）</p>
+    <p>那钳位是多余的吗？不是：<code>v</code> 很小时（比如末端减速到 100mm/s），ω=3 对应的半径是 33mm &lt; 56.25mm，
+       这时钳位就会起作用。它是一个"低速 + 大转角"的边界保护。</p>
+  </details>
+
+  <h3 id="sec24">练习 3（改参数，看结论）</h3>
+  <p>LOS 制导里，把前视距离从 150mm 加到 300mm，收敛会变快还是变慢？阻尼会变大还是变小？
+     如果同时把车速从 400 提到 600，需要把前视调到多少才能保持原来的阻尼比？</p>
+  <details>
+    <summary>展开参考答案</summary>
+    <p><code>ωn = √(v·Kp/L)</code>：L 从 150 到 300，ωn 降为 1/√2 = 0.71 倍 ⇒ <b>收敛变慢</b>（周期变长）。</p>
+    <p><code>ζ = ½√(Kp·L/v)</code>：L 加倍，ζ 变为 √2 = 1.41 倍 ⇒ <b>阻尼变大</b>，从 0.61 变到 0.87，几乎不过冲。
+       这就是"前视距离是稳定性的旋钮"。</p>
+    <p>保持 ζ 不变：<code>ζ ∝ √(L/v)</code> ⇒ v 从 400 到 600（×1.5），L 也要 ×1.5 = <b>225mm</b>。</p>
+    <p>这就是"速度自适应前视"<code>los = 0.4·v</code> 的来历：0.4 秒的行程，400mm/s 时正好 160mm，
+       600mm/s 时 240mm —— 和上面手算的 225mm 是一个量级。工程上这种"按时间常数取前视"的写法比硬编码一个好调。</p>
+  </details>
+
+  <h2 id="test">9. 怎么验证</h2>
+  <ul class="checks">
+    <li><input type="checkbox" id="t1"><label for="t1">推车 2m，<code>DIST</code> 读数误差 &lt; 1%（验证 mm/count）</label></li>
+    <li><input type="checkbox" id="t2"><label for="t2">左右轮各 200mm/s 时，正解算出 v=200±5、ω≈0±0.05</label></li>
+    <li><input type="checkbox" id="t3"><label for="t3">左 300 / 右 100 时，ω 的符号和实际转向一致（架起来看）</label></li>
+    <li><input type="checkbox" id="t4"><label for="t4">静止 30 秒，<code>yaw</code> 漂移 &lt; 1°（验证陀螺零偏）</label></li>
+    <li><input type="checkbox" id="t5"><label for="t5">绕一个已知半径的圆走一圈，<code>dist ≈ 2πR</code>（误差 &lt; 3%）、<code>yaw ≈ 360°</code></label></li>
+    <li><input type="checkbox" id="t6"><label for="t6">速度阶跃（0→300）时，实测速度的上升时间在 100~200ms（一阶低通 + 速度环的共同结果）</label></li>
+    <li><input type="checkbox" id="t7"><label for="t7">只留 P 的循线，能找到"刚好开始摆"的临界 Kp，且实际用值是它的 0.5~0.7 倍</label></li>
+    <li><input type="checkbox" id="t8"><label for="t8">满占空比堵转 3 秒后松开，积分项能在 0.5 秒内退到 0（验证抗饱和）</label></li>
+  </ul>
+
+  <h2 id="pit">10. 踩过的坑</h2>
+  <div class="table-wrap">
+  <table>
+    <tr><th>现象</th><th>错在哪</th><th>公式上的原因</th></tr>
+    <tr><td>PID 越调越疯，一给就满舵</td><td>反解符号写反</td><td><code>vl = v + ωW/2</code> 和 <code>ω=(vl−vr)/W</code> 必须成对；只改一处等于正反馈</td></tr>
+    <tr><td>车往前走，里程却在减少</td><td><code>ENC_DIR_L</code> 或 A/B 相接反</td><td>计数符号反了，<code>ds</code> 变成负的，位姿往回走</td></tr>
+    <tr><td>速度曲线毛刺大，D 项乱跳</td><td>没滤波 / α 太大</td><td>D 把噪声放大 <code>1/dt</code>；10ms 采样时 1 个计数就是 13mm/s</td></tr>
+    <tr><td>发车瞬间车抖一下</td><td>第一拍算了 D</td><td><code>e_prev=0</code>，<code>D=e/dt</code> 是个巨大尖峰</td></tr>
+    <tr><td>冲过终点才停</td><td>积分饱和</td><td>I 攒满 <code>i_max</code>，退出要 <code>i_max/(Ki·e)</code> 秒</td></tr>
+    <tr><td>转向时车会"卡一下"</td><td>钳位</td><td>内轮要倒转 ⇒ 推移 ⇒ 半径被钉在 W/2，是物理极限不是 bug</td></tr>
+    <tr><td>弧上总是切内圈</td><td>前馈没按实际车速缩放</td><td><code>ω_ff = v/R</code>，v 降了而前馈没降 ⇒ 60% 档时前馈偏大 1.67 倍（仿真实测偏内 8.9mm）</td></tr>
+    <tr><td>直线跑 1m 偏 20mm 以上</td><td>只锁航向，不修横向</td><td>锁航向的误差只和 yaw 有关，横向偏差不在环里（LOS 才修）</td></tr>
+    <tr><td>高速画龙，低速没事</td><td>前视距离固定</td><td><code>ζ ∝ 1/√v</code>，速度上去阻尼掉下来</td></tr>
+    <tr><td>yaw 每圈多转 1~2°</td><td>陀螺零偏</td><td>零偏 0.5°/s × 20s = 10°；靠出弧几何 snap 清掉</td></tr>
+  </table>
+  </div>
+
+</div>
+</main>
+
+<!-- ==================== 代码源（由源文件按行号原样填入） ==================== -->
+<script type="text/plain" id="snip-mm">
+/* 每个轮子单独换算: 两个电机减速比不同 (board.h ENC_CPR_L / ENC_CPR_R) */
+float Encoder_MmPerCountL(void) { return 3.14159265f * g_par.wheel_d / ENC_CPR_L; }
+float Encoder_MmPerCountR(void) { return 3.14159265f * g_par.wheel_d / ENC_CPR_R; }
+</script>
+
+<script type="text/plain" id="snip-enc">
+void Encoder_Update(float dt)
+{
+    uint16_t cl = (uint16_t)ENC_L_TIM->CNT;
+    uint16_t cr = (uint16_t)ENC_R_TIM->CNT;
+    int16_t  nl = (int16_t)(cl - s_prev_l) * ENC_DIR_L;  /* 16 位回绕自动正确 */
+    int16_t  nr = (int16_t)(cr - s_prev_r) * ENC_DIR_R;
+    float    kl = Encoder_MmPerCountL(), kr = Encoder_MmPerCountR();
+
+    s_prev_l = cl;
+    s_prev_r = cr;
+    s_total_l += nl;
+    s_total_r += nr;
+
+    s_dl = nl * kl;
+    s_dr = nr * kr;
+    if (dt < 0.001f) dt = 0.001f;
+    s_raw_vl = s_dl / dt;
+    s_raw_vr = s_dr / dt;
+    s_vl += SPEED_LPF * (s_raw_vl - s_vl);
+    s_vr += SPEED_LPF * (s_raw_vr - s_vr);
+}
+</script>
+
+<script type="text/plain" id="snip-pose">
+void Pose_Update(float dl, float dr, float dyaw)
+{
+    float ds  = 0.5f * (dl + dr);
+    float mid = s_pose.yaw + 0.5f * dyaw;      /* 中点积分, 比欧拉法准 */
+    s_pose.x    += ds * F_Cos(mid);
+    s_pose.y    += ds * F_Sin(mid);
+    s_pose.yaw  += dyaw;
+    s_pose.dist += (ds > 0) ? ds : -ds;
+}
+</script>
+
+<script type="text/plain" id="snip-diff">
+    /*---------- 4. 差速分配, 只许前进 ----------*/
+    s_tl = s_v + s_omega * W * 0.5f;
+    s_tr = s_v - s_omega * W * 0.5f;
+    if (s_tr < 0) { s_tl -= s_tr; s_tr = 0; }     /* 保持差值 = 原地绕右轮转 */
+    if (s_tl < 0) { s_tr -= s_tl; s_tl = 0; }
+    s_tl = Clampf(s_tl, 0, V_ABS_MAX);
+    s_tr = Clampf(s_tr, 0, V_ABS_MAX);
+</script>
+
+<script type="text/plain" id="snip-ff">
+/* 弧段曲率前馈按"实际车速"缩放.
+ *   track.c 给的 omega_ff = turn x VA / FR x AFF, 用的是没乘速度档的 VA;
+ *   车实际速度是 s_v (速度档 + 加速度限制以后), 前馈应是 s_v / FR.
+ *   不缩放的话 60% 档前馈大 1.67 倍 -> 车往弧内切 (仿真: 偏内 8.9mm) */
+static float ArcFF(const Guide_t *g)
+{
+    if (g->v_ref < 1.0f) return 0.0f;
+    return g->omega_ff * Clampf(s_v / g->v_ref, 0.0f, 2.0f);
+}
+</script>
+
+<script type="text/plain" id="snip-pid">
+float PID_Update(PID_t *p, float e, float dt)
+{
+    float raw_d, out, i_new;
+
+    if (dt < 1e-4f) dt = 1e-4f;
+    if (e < p->deadband && e > -p->deadband) e = 0.0f;
+
+    /* 微分: 第一拍没有历史, 不算 (否则起步一个大尖峰) */
+    raw_d = p->first ? 0.0f : (e - p->prev_e) / dt;
+    p->d += p->d_lpf * (raw_d - p->d);
+    p->prev_e = e;
+    p->first = 0;
+
+    i_new = Clamp(p->i + p->ki * e * dt, p->i_max);
+    out = p->kp * e + i_new + p->kd * p->d;
+
+    /* 抗饱和: 饱和并且积分还想往外推 -> 这一拍不积分 */
+    if ((out > p->out_max && e > 0.0f) || (out < -p->out_max && e < 0.0f))
+    {
+        out = p->kp * e + p->i + p->kd * p->d;
+    }
+    else
+    {
+        p->i = i_new;
+    }
+
+    p->out = Clamp(out, p->out_max);
+    return p->out;
+}
+</script>
+
+<script type="text/plain" id="snip-head">
+    if (s_steer == STEER_HEADING)
+    {
+        s_head_err = g.yaw_ref - ps->yaw;
+        /* 门控积分: 误差大时 ki=0 (积分冻结, 不清零), 回到 5 度以内才继续积 */
+        s_pid_head.ki = (Absf(s_head_err) < HEAD_I_GATE_DEG * 0.01745329f) ? HEAD_KI : 0.0f;
+        s_omega = PID_Update(&s_pid_head, s_head_err, dt);
+        s_head_bad = (Absf(s_head_err) > HEADING_ERR_MAX) ? (uint16_t)(s_head_bad + CONTROL_MS) : 0;
+        if (s_head_bad > 500) { Fault(F_HEADING); return; }
+    }
+    else if (s_steer == STEER_LINE)
+    {
+        s_head_err = 0;
+        s_omega = ArcFF(&g) + PID_Update(&s_pid_line, Gray_Pos(), dt);
+    }
+</script>
+
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  "use strict";
+  var $ = Site.$, W = 112.5;
+
+  /* ---------------- 2.1 俯视小车 ---------------- */
+  var carCv = $('#carCv');
+
+  function carView(cv, H){
+    var dpr = window.devicePixelRatio || 1;
+    var w = cv.clientWidth || 900;
+    cv.width = Math.round(w*dpr); cv.height = Math.round(H*dpr);
+    cv.style.height = H + 'px';
+    var ctx = cv.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, H);
+    return { ctx: ctx, w: w, h: H,
+             X: function(x){ return w/2 + x; },
+             Y: function(y){ return H/2 + y; } };
+  }
+
+  function drawCar(){
+    var v = +$('#kV').value, om = +$('#kW').value;
+    if (!isFinite(v))  v  = 300;
+    if (!isFinite(om)) om = 0.9;
+    var vl = v + om*W/2, vr = v - om*W/2;
+    var vl2 = vl, vr2 = vr, clamped = false;
+    if (vr2 < 0){ vl2 -= vr2; vr2 = 0; clamped = true; }
+    if (vl2 < 0){ vr2 -= vl2; vl2 = 0; clamped = true; }
+
+    var V = carView(carCv, 300), c = V.ctx;
+    var k = 2.0;                       /* px per mm */
+    var yL = -W/2*k, yR = +W/2*k;
+
+    /* 轨迹线（理想直线 + 转弯圆弧） */
+    c.save();
+    c.strokeStyle = 'rgba(56,189,248,.25)'; c.lineWidth = 1; c.setLineDash([6,6]);
+    c.beginPath(); c.moveTo(0, V.Y(0)); c.lineTo(V.w, V.Y(0)); c.stroke();
+    c.restore();
+
+    /* 车身 */
+    c.save();
+    c.translate(V.X(0), V.Y(0));
+    c.fillStyle = '#16233a'; c.strokeStyle = '#9fe0ff'; c.lineWidth = 1.8;
+    c.beginPath();
+    c.rect(-70*k, -45*k, 150*k, 90*k);
+    c.fill(); c.stroke();
+    /* 车头 */
+    c.beginPath(); c.moveTo(80*k, -20*k); c.lineTo(96*k, 0); c.lineTo(80*k, 20*k);
+    c.strokeStyle = '#38bdf8'; c.lineWidth = 2; c.stroke();
+    c.restore();
+
+    /* 轮子 */
+    function wheel(cy, spd){
+      var px = -12*k;
+      c.fillStyle = spd > 0 ? '#2b3a52' : '#4a2530';
+      c.fillRect(V.X(px - 12*k), V.Y(cy) - 7, 24*k, 14);
+      c.strokeStyle = '#5b7391'; c.lineWidth = 1; c.strokeRect(V.X(px - 12*k), V.Y(cy) - 7, 24*k, 14);
+    }
+    wheel(-W/2*k, vl2); wheel(W/2*k, vr2);
+
+    /* 速度箭头：长度 ∝ 速度 */
+    function arrow(cy, spd, color){
+      if (Math.abs(spd) < 1) return;
+      var len = Math.min(180, Math.abs(spd)*0.38) * (spd >= 0 ? 1 : -1);
+      var y = V.Y(cy);
+      c.save();
+      c.strokeStyle = color; c.fillStyle = color; c.lineWidth = 3;
+      c.beginPath(); c.moveTo(V.X(-40), y); c.lineTo(V.X(-40+len), y); c.stroke();
+      var tip = -40+len;
+      c.beginPath(); c.moveTo(V.X(tip), y); c.lineTo(V.X(tip-9*Math.sign(len)), y-5);
+      c.lineTo(V.X(tip-9*Math.sign(len)), y+5); c.closePath(); c.fill();
+      c.restore();
+    }
+    arrow(-W/2*k, vl2, '#38bdf8');
+    arrow(W/2*k, vr2, '#818cf8');
+
+    /* 瞬心 */
+    if (Math.abs(om) > 0.05 && Math.abs(v/om) < 900){
+      var R = v/om;   /* 右转 R>0 ⇒ 瞬心在 +y（下方） */
+      var iy = V.Y(R*k);
+      c.save();
+      c.strokeStyle = 'rgba(251,191,36,.5)'; c.setLineDash([5,5]); c.lineWidth = 1.2;
+      c.beginPath(); c.moveTo(V.X(0), V.Y(+W/2*k)); c.lineTo(V.X(0), iy); c.stroke();
+      c.restore();
+      if (iy > 0 && iy < V.h) {
+        c.fillStyle = '#fbbf24';
+        c.beginPath(); c.arc(V.X(0), iy, 4, 0, 6.2832); c.fill();
+        c.font = '11px Consolas, monospace'; c.fillText('ICR', V.X(8), iy - 6);
+      } else {
+        c.fillStyle = '#fbbf24'; c.font = '11px Consolas, monospace';
+        c.fillText('ICR 在画面外（R = ' + Math.round(Math.abs(R)) + ' mm）', 12, V.h - 12);
+      }
+    }
+
+    /* 标注 */
+    c.fillStyle = '#9fb0c8'; c.font = '11px Consolas, monospace';
+    c.fillText('左轮 vl = ' + vl2.toFixed(1), 12, V.Y(yL) - 14);
+    c.fillText('右轮 vr = ' + vr2.toFixed(1), 12, V.Y(yR) + 22);
+
+    var txt =
+      '<span class="k">反解</span>  vl = v + ω·W/2 = ' + vl.toFixed(2) + '    vr = v − ω·W/2 = ' + vr.toFixed(2) +
+      (clamped ? '    <b>→ 钳位后 ' + vl2.toFixed(2) + ' / ' + vr2.toFixed(2) + '</b>' : '    （两个都 ≥ 0，不需要钳位）') + '\n' +
+      '<span class="k">转弯半径</span> R = |v/ω| = ' + (Math.abs(om) < 0.05 ? '∞（直行）' : Math.abs(v/om).toFixed(0) + ' mm') +
+      '    <span class="k">最紧半径</span> W/2 = ' + (W/2).toFixed(2) + ' mm\n' +
+      '<span class="k">ω</span> = ' + om.toFixed(2) + ' rad/s = ' + (om*57.29578).toFixed(1) + '°/s' +
+      (om > 0.05 ? '（右转）' : (om < -0.05 ? '（左转）' : '（直行）'));
+    if (clamped){
+      txt += '\n<span class="k">钳位做了什么</span> 两个轮速同时 +' + Math.abs(Math.min(vl, vr)).toFixed(2) +
+             ' ⇒ 差不变（ω 不变）、半径变成 W/2 ⇒ 绕内轮转';
+    }
+    $('#carOut').innerHTML = txt;
+  }
+
+  /* ---------------- 5.2 位姿积分误差 ---------------- */
+  var RC = 1000/Math.PI;          /* 走 1m 转 180° */
+  var LEN = 1000, VT = 300;
+
+  function errCurve(dt, mode){
+    var ds = VT*dt; if (!(ds > 0)) ds = 3;          /* dt=0/NaN 时兜底, 否则 n=Infinity 会死循环 */
+    var n = Math.min(4000, Math.max(4, Math.round(LEN/ds)));
+    var dth = ds/RC, x = 0, y = 0, yaw = 0, s = 0, out = [];
+    for (var i = 0; i < n; i++){
+      var mid = (mode === 1) ? (yaw + 0.5*dth) : yaw;
+      x += ds*Math.cos(mid); y += ds*Math.sin(mid); yaw += dth; s += ds;
+      var ang = s/RC;
+      var ex = RC*Math.sin(ang), ey = RC*(1 - Math.cos(ang));
+      var dx = x - ex, dy = y - ey;
+      out.push([s, Math.sqrt(dx*dx + dy*dy)]);
+    }
+    return out;
+  }
+
+  function drawPose(){
+    var dt = (+$('#pDt').value)/1000;
+    if (!(dt > 0)) dt = 0.01;                     /* 读不到 value 时兜底, 保护下面的除法 */
+    var nStep = Math.max(4, Math.round(LEN/(VT*dt))), dth = Math.PI/nStep;
+    var a = errCurve(dt, 0), b = errCurve(dt, 1);
+    var ea = a[a.length-1][1], eb = b[b.length-1][1];
+    Site.Plot('poseCv', {
+      xmin:0, xmax:1000, ymin:0, ymax:Math.max(4, ea*1.25),
+      xlabel:'已走 mm', ylabel:'位置误差 mm',
+      series:[
+        {pts:a, color:'#fbbf24', width:2.2, fill:'rgba(251,191,36,.12)'},
+        {pts:b, color:'#38bdf8', width:2.2}
+      ]
+    });
+    $('#poseOut').innerHTML =
+      '<span class="k">dt</span> ' + (dt*1000).toFixed(0) + ' ms    <span class="k">每步</span> ' + (VT*dt).toFixed(1) +
+      ' mm    <span class="k">步数</span> ' + Math.round(LEN/(VT*dt)) + '\n' +
+      '<span class="k">欧拉法</span> 终点误差 ' + ea.toFixed(2) + ' mm\n' +
+      '<span class="k">中点法</span> 终点误差 ' + eb.toFixed(4) + ' mm    （比欧拉法小 ' + Math.round(ea/Math.max(eb,1e-9)) + ' 倍）\n' +
+      '<span class="k">理论值</span> 欧拉 ≈ 弦长 × dθ/2 = ' + (2*RC*dth/2).toFixed(2) +
+      ' mm（弦长 ' + (2*RC).toFixed(1) + ' mm，dθ = ' + (dth*57.29578).toFixed(3) + '°），和曲线完全对得上';
+  }
+
+  /* ---------------- 5.9 公式计算器 ---------------- */
+  var calcCv = $('#calcCv'), AIM = 50;
+
+  function calcGeom(){
+    var FW = +$('#cFW').value, FR = +$('#cFR').value, L = +$('#cL').value;
+    if (!(FW > 0)) FW = 1000;
+    if (!(FR > 0)) FR = 360;
+    if (!(L >= 0)) L = 100;
+    if (L > FR*0.9) L = FR*0.9;               /* L 不能追上 R, 否则 √(R²−L²)/asin 没意义 */
+    var diag0 = Math.sqrt(FW*FW + (2*FR)*(2*FR));
+    var ang0 = Math.atan2(2*FR, FW);
+    /* A->C: 终点向圆心 (FW, FR) 收 AIM, 方向是 (0,-1) */
+    var ax = FW, ay = 2*FR - AIM;
+    var diag = Math.hypot(ax, ay), ang = Math.atan2(ay, ax);
+    var arc = Math.PI*FR;
+    var rIn = Math.sqrt(FR*FR - L*L), arcIn = Math.PI*rIn;
+    var lap2 = 2*Math.hypot(FW, 0.4*AIM) + 2*arc;
+    var lap3 = 2*diag + 2*arc;
+    var delta = Math.asin(Math.min(1, L/FR))*57.29578;
+    return { FW:FW, FR:FR, L:L, diag0:diag0, ang0:ang0*57.29578, ax:ax, ay:ay,
+             diag:diag, ang:ang*57.29578, arc:arc, rIn:rIn, arcIn:arcIn,
+             lap2:lap2, lap3:lap3, delta:delta };
+  }
+
+  function drawCalc(){
+    var g = calcGeom();
+    var V = carView(calcCv, 380), c = V.ctx;
+    var pad = 40;
+    var wx0 = -g.FR - 160, wx1 = g.FW + g.FR + 60;
+    var wy0 = 80, wy1 = 2*g.FR + 80;
+    var k = Math.min((V.w - 2*pad)/(wx1 - wx0), (V.h - 2*pad)/(wy1 - wy0));
+    var ox = (V.w - (wx1-wx0)*k)/2 - wx0*k;
+    var oy = (V.h - (wy1-wy0)*k)/2 - wy0*k;
+    function X(x){ return ox + x*k; }
+    function Y(y){ return oy + y*k; }
+
+    /* 场地：两段半圆弧（黑线）+ 两条直边（没线） */
+    c.save();
+    c.strokeStyle = '#38bdf8'; c.lineWidth = Math.max(4, 7*k);
+    c.beginPath(); c.arc(X(g.FW), Y(g.FR), g.FR*k, -Math.PI/2, Math.PI/2); c.stroke();
+    c.beginPath(); c.arc(X(0), Y(g.FR), g.FR*k, Math.PI/2, Math.PI*1.5); c.stroke();
+    c.restore();
+    c.save();
+    c.strokeStyle = '#26334a'; c.lineWidth = 1.4; c.setLineDash([7,6]);
+    c.beginPath(); c.moveTo(X(0), Y(0)); c.lineTo(X(g.FW), Y(0)); c.stroke();
+    c.beginPath(); c.moveTo(X(g.FW), Y(2*g.FR)); c.lineTo(X(0), Y(2*g.FR)); c.stroke();
+    c.restore();
+
+    /* 题 3 路线 */
+    c.save();
+    c.strokeStyle = '#818cf8'; c.lineWidth = 2;
+    c.beginPath(); c.moveTo(X(0), Y(0)); c.lineTo(X(g.ax), Y(g.ay)); c.stroke();
+    c.beginPath(); c.arc(X(g.FW), Y(g.FR), g.FR*k, Math.PI/2, -Math.PI/2, true); c.stroke();
+    c.beginPath(); c.moveTo(X(g.FW), Y(0)); c.lineTo(X(0), Y(g.ay)); c.stroke();
+    c.beginPath(); c.arc(X(0), Y(g.FR), g.FR*k, Math.PI/2, Math.PI*1.5); c.stroke();
+    c.restore();
+
+    /* 点 + 内收端点 */
+    c.fillStyle = '#dbe7f5'; c.font = '600 12px Consolas, monospace';
+    c.textAlign = 'center'; c.textBaseline = 'middle';
+    c.fillText('A', X(0)-16, Y(0)+18);
+    c.fillText('B', X(g.FW)+16, Y(0)+18);
+    c.fillText('C', X(g.FW)+16, Y(2*g.FR)-14);
+    c.fillText('D', X(0)-16, Y(2*g.FR)-14);
+    c.fillStyle = '#f472b6';
+    c.beginPath(); c.arc(X(g.ax), Y(g.ay), 3, 0, 6.2832); c.fill();
+    c.beginPath(); c.arc(X(0), Y(g.ay), 3, 0, 6.2832); c.fill();
+
+    /* 尺寸线 */
+    c.strokeStyle = '#3a4a63'; c.lineWidth = 1; c.setLineDash([]);
+    var yd = 40;
+    c.beginPath(); c.moveTo(X(0), Y(yd)); c.lineTo(X(g.FW), Y(yd)); c.stroke();
+    c.fillStyle = '#6c7f9a'; c.font = '11px Consolas, monospace';
+    c.fillText('FW = ' + g.FW, X(g.FW/2), Y(yd) - 10);
+    c.fillStyle = '#c792ea'; c.font = '11px Consolas, monospace'; c.textAlign = 'left';
+    c.fillText('对角 ' + g.diag.toFixed(0) + 'mm / ' + g.ang.toFixed(1) + '°', X(g.FW*0.12), Y(g.FR*0.55));
+    c.fillStyle = '#fbbf24';
+    c.fillText('δ = ' + g.delta.toFixed(1) + '°', X(g.FW + g.FR*0.55), Y(2*g.FR));
+
+    $('#calcOut').innerHTML =
+      '<span class="k">对角线</span> 不收 ' + g.diag0.toFixed(2) + ' mm / ' + g.ang0.toFixed(2) +
+      '°    →  内收 ' + AIM + 'mm 后 <b>' + g.diag.toFixed(2) + ' mm / ' + g.ang.toFixed(2) + '°</b>\n' +
+      '<span class="k">弧长</span> πR = ' + g.arc.toFixed(2) + ' mm（探头路径）    轮轴实际 π√(R²−L²) = ' + g.arcIn.toFixed(2) + ' mm\n' +
+      '<span class="k">一圈</span> 题 2 = 2·FW + 2πR ≈ ' + g.lap2.toFixed(0) + ' mm    题 3 = 2·对角 + 2πR ≈ ' + g.lap3.toFixed(0) + ' mm\n' +
+      '<span class="k">出弧补偿</span> δ = asin(L/R) = ' + g.delta.toFixed(2) + '°    ⇒ 1m 直线上偏 ' +
+      (1000*Math.sin(g.delta/57.29578)).toFixed(0) + ' mm\n' +
+      '<span class="k">轮轴内圈</span> √(R²−L²) = ' + g.rIn.toFixed(2) + ' mm    ⇒ 每段弧少走 ' +
+      (g.arc - g.arcIn).toFixed(1) + ' mm';
+  }
+
+  /* ---------------- 启动 ---------------- */
+  Site.on('kV', drawCar);
+  Site.on('kW', drawCar);
+  Site.on('pDt', drawPose);
+  Site.on('cFW', drawCalc);
+  Site.on('cFR', drawCalc);
+  Site.on('cL', drawCalc);
+
+  drawCar();
+  drawPose();
+  drawCalc();
+
+  var rz;
+  window.addEventListener('resize', function(){
+    clearTimeout(rz);
+    rz = setTimeout(function(){ drawCar(); drawPose(); drawCalc(); }, 120);
+  });
+})();
+</script>
+</body>
+</html>

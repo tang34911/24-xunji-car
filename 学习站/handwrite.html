@@ -1,0 +1,518 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>怎么手写出这么多代码 · 循迹小车拆解</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="handwrite">
+<div id="sidebar"></div>
+<button id="mobileBtn">☰</button>
+<div id="toc"></div>
+
+<main id="main">
+<div class="wrap">
+
+  <div class="topbar">
+    <div class="crumb">第三步 · <b>从会看到会写</b></div>
+    <div class="spacer"></div>
+    <span class="pill">方法论</span><span class="pill gray">14 天计划</span><span class="pill gray">增量开发</span>
+  </div>
+
+  <h1>怎么手写出这么多代码</h1>
+  <p class="muted">这是整套材料里唯一"不教技术"的一章。技术可以查，<b>把 3800 行拆成能一步步写出来的顺序</b>这件事，只能靠方法。</p>
+
+  <h2 id="math">先把账算清楚：其实没那么多</h2>
+  <p>看到"17 个文件、3800 行"会本能地觉得写不出来。但把行数按性质拆开，你会发现<b>真正需要你动脑子的部分只有四成</b>：</p>
+
+  <div class="fig">
+    <canvas id="mixCv" data-h="150"></canvas>
+    <div class="cap">3762 行 .c 代码的构成（按实际文件估算）</div>
+  </div>
+
+  <div class="grid g3">
+    <div class="card flat" style="margin:0">
+      <div class="n" style="font-family:var(--mono);font-size:24px;color:var(--acc)">~35%</div>
+      <b>注释和空行</b>
+      <p class="small muted">这套代码注释写得很啰嗦，而且是故意的 —— 调车时你会隔三天回来看一个参数为什么是 360 而不是 400。</p>
+    </div>
+    <div class="card flat" style="margin:0">
+      <div class="n" style="font-family:var(--mono);font-size:24px;color:var(--warn)">~25%</div>
+      <b>硬件配置样板</b>
+      <p class="small muted">开时钟、填结构体、GPIO_Init、TIM_TimeBaseInit……每一段都是"查手册抄顺序"，写熟了就变成肌肉记忆。</p>
+    </div>
+    <div class="card flat" style="margin:0">
+      <div class="n" style="font-family:var(--mono);font-size:24px;color:var(--ok)">~40%</div>
+      <b>真正要想的逻辑</b>
+      <p class="small muted">PID、路线状态机、到点判断、安全保护。这部分大概 1500 行，而且是<b>一天写 100 行也算快</b>的那种。</p>
+    </div>
+  </div>
+
+  <div class="note">
+    <b>换算一下</b>
+    1500 行"要动脑的代码" ÷ 14 天 = 107 行/天。加上样板和注释也就是 270 行/天。
+    一个能坚持的下午（4 小时）完全做得到 —— 前提是你<b>不是从零开始同时想 14 件事</b>。
+    真实项目里翻车的从来不是"写不完"，而是"写到一半发现底层错了要全部重来"。
+  </div>
+
+  <h2 id="law">唯一的铁律：每一层都要能单独看见效果</h2>
+  <p>这是所有嵌入式项目的第一原则。它的意思很具体：<b>你写的下一段代码，必须能在 30 分钟内用眼睛或串口验证它对不对。</b></p>
+
+  <div class="grid g2">
+    <div class="card flat" style="margin:0;border-color:rgba(52,211,153,.3)">
+      <span class="pill ok">对的顺序</span>
+      <ul class="small" style="margin-bottom:0">
+        <li>点亮一颗 LED → 看到亮</li>
+        <li>配 1ms 定时器 → 串口每秒钟打印一个数，数得清</li>
+        <li>出 20kHz PWM → 示波器/听声音</li>
+        <li>写速度环 → 架空看轮子转速能不能跟上目标</li>
+        <li>加航向 → 手推一下车，看它自己回正</li>
+        <li>加循线 → 拿一张黑纸条在探头下晃</li>
+        <li>最后才拼路线</li>
+      </ul>
+    </div>
+    <div class="card flat" style="margin:0;border-color:rgba(251,113,133,.3)">
+      <span class="pill bad">错的顺序</span>
+      <ul class="small" style="margin-bottom:0">
+        <li>先写一个完整的 main，把 17 个模块的 Init 全写上</li>
+        <li>烧进去，没反应</li>
+        <li>不知道是 GPIO 配错了、时钟没开、还是灰度没接</li>
+        <li>开始逐个注释掉初始化试</li>
+        <li>三天后放弃了</li>
+      </ul>
+      <p class="small muted" style="margin:10px 0 0">这两种顺序的差别不是"快慢"，是<b>能不能定位问题</b>。</p>
+    </div>
+  </div>
+
+  <h2 id="order">正确的开发顺序（12 个里程碑）</h2>
+  <p>下面这张表就是这套代码的真实生长过程。点每一行看细节。<b>严格按顺序做，每一步都通过再往下。</b></p>
+
+  <div class="table-wrap">
+  <table id="msTable">
+    <tr><th>#</th><th>里程碑</th><th>产出</th><th>代码量</th><th>验证方式</th></tr>
+    <tr data-ms="1"><td>1</td><td>点亮 LED</td><td><code>led.c</code> 的 20 行</td><td>20 行</td><td>LED 常亮</td></tr>
+    <tr data-ms="2"><td>2</td><td>1ms 节拍 + 串口</td><td><code>timer.c</code> + <code>bt.c</code></td><td>250 行</td><td>串口每秒打印一次 <code>t=1000</code></td></tr>
+    <tr data-ms="3"><td>3</td><td>PWM 出波形</td><td><code>motor.c</code> 的 Init/Apply</td><td>100 行</td><td>示波器 20kHz，轮子转</td></tr>
+    <tr data-ms="4"><td>4</td><td>编码器读数</td><td><code>encoder.c</code></td><td>90 行</td><td><code>ODO</code> 命令，手推轮子计数变化</td></tr>
+    <tr data-ms="5"><td>5</td><td>速度闭环</td><td><code>pid.c</code> + 速度环</td><td>120 行</td><td>架空，目标 300mm/s 实测稳定在 300</td></tr>
+    <tr data-ms="6"><td>6</td><td>灰度读数</td><td><code>gray.c</code> 采集部分</td><td>110 行</td><td><code>GRAY</code> 命令，白纸黑线数值差很大</td></tr>
+    <tr data-ms="7"><td>7</td><td>循线转向</td><td>质心 + 循线 PD</td><td>80 行</td><td>拿黑纸条在探头下晃，轮子跟着左右转</td></tr>
+    <tr data-ms="8"><td>8</td><td>软件 I2C + OLED</td><td><code>i2c_soft.c</code> + <code>oled.c</code></td><td>350 行</td><td>屏幕显示一行字</td></tr>
+    <tr data-ms="9"><td>9</td><td>MPU6050 航向</td><td><code>imu.c</code></td><td>150 行</td><td><code>IMU</code> 命令，右转 90° 显示 +90</td></tr>
+    <tr data-ms="10"><td>10</td><td>航向闭环</td><td>航向 PD + 差速分配</td><td>100 行</td><td>地上走直线 1m，偏 &lt; 30mm</td></tr>
+    <tr data-ms="11"><td>11</td><td>路线状态机</td><td><code>track.c</code></td><td>400 行</td><td>跑完题 1，能自己停在 B 点</td></tr>
+    <tr data-ms="12"><td>12</td><td>参数系统 + 安全</td><td><code>params.c</code>、限幅、故障</td><td>400 行</td><td>蓝牙改参数、<code>SAVE</code> 断电不丢、堵转能断电</td></tr>
+  </table>
+  </div>
+
+  <div class="card flat" id="msDetail">
+    <p class="muted small" style="margin:0">↑ 点表格里任意一行，显示这一步的具体做法和"卡住时先查什么"。</p>
+  </div>
+
+  <div class="warn">
+    <b>最容易犯的错：跳过第 5 步</b>
+    很多人觉得速度闭环"不重要，先让车跑起来再说"。结果循线一开，车在弧上抖成一团 —— 因为循线环的输出要靠速度环执行，
+    <b>速度环不行，上面所有环都白调</b>。第 5 步虽然最枯燥（就是调 SFF/SKP/SKI），但它决定了后面所有调的起点。
+  </div>
+
+  <h2 id="habits">六个写代码的习惯</h2>
+
+  <h3 id="sec1">1. 一个文件只认识它下面那一层</h3>
+  <p>写 <code>gray.c</code> 的时候，脑子里只能有"8 个 ADC 值和一根线"，不能想"车该怎么转"。想知道线在哪，输出 <code>Gray_Pos()</code> 让上层去判断。</p>
+  <p class="small muted">检验方法：如果一个模块里出现了别的模块的名字（比如 <code>gray.c</code> 里出现 <code>Motor_Set</code>），说明分层错了一层，把它上移。</p>
+
+  <h3 id="sec2">2. 状态一律 static，只开 Get 口</h3>
+  <div class="code" data-src="s-static" data-title="每个模块的标准变量写法"></div>
+  <p class="small">这样"谁改了这个变量"永远只会出现在本文件里。全局变量满天飞的项目，一个 bug 要找三天。</p>
+
+  <h3 id="sec3">3. 一次只让一个函数干一件事</h3>
+  <p>看 <code>motor.c</code> 的拆法：<code>Shape()</code> 只算数（纯函数，好测）、<code>Apply()</code> 只碰寄存器（难测）、<code>Motor_Set()</code> 只做流程编排。
+    这不是洁癖 —— 当你发现"死区加错了"的时候，只需要看 <code>Shape()</code> 那 25 行。</p>
+
+  <h3 id="sec4">4. 用参数表代替 if-else 森林</h3>
+  <div class="code" data-src="s-table" data-title="示意：params.c 的表驱动写法（简化版，不是原文）"></div>
+  <p class="small">加一个可调参数 = 结构体加一个字段 + 表里加一行。<b>不要</b>写 <code>if (!strcmp(name,"VS")) ... else if (!strcmp(name,"VA")) ...</code> 几十个分支，那种代码改三次就再也改不动了。</p>
+
+  <h3 id="sec5">5. 每个硬件模块都提供"自检命令"</h3>
+  <p>这套代码里有四条，全部是给"车不动了"准备的：</p>
+  <div class="table-wrap">
+  <table>
+    <tr><th>命令</th><th>它一次排除什么</th></tr>
+    <tr><td><code>MT:30</code></td><td>电机开环转 1.5s，打印编码器计数 → 一次分清"电机没电 / 编码器没信号 / 方向反了"</td></tr>
+    <tr><td><code>GRAY</code></td><td>打印 8 路 raw + 黑度 → 分清"探头没接 / 太高 / 校准值错"</td></tr>
+    <tr><td><code>IMU</code></td><td>打印 whoami + 三轴转角 + 重力方向 → 分清"没找到 / 方向反 / 装歪了"</td></tr>
+    <tr><td><code>ODO</code></td><td>打印累计计数和毫米 → 核对 CPR 和轮径</td></tr>
+  </table>
+  </div>
+  <p class="small muted">写模块的时候顺手加一条这样的命令，比你后期拿示波器猜快十倍。</p>
+
+  <h3 id="sec6">6. 所有"魔法数字"只能出现在一个地方</h3>
+  <p><code>board.h</code> 是唯一的配置源。引脚、轮径、CPR、限幅、默认 PID 全在那 260 行里。<b>其它文件里出现 <code>4799</code>、<code>1560</code> 这种裸数字就是错。</b></p>
+  <p class="small muted">好处很直接：换一台车（轮径 80mm 而不是 65mm），只改两行，不用全项目搜。</p>
+
+  <h2 id="naming">命名规范（照抄就行）</h2>
+  <div class="table-wrap">
+  <table>
+    <tr><th>对象</th><th>规则</th><th>例子</th></tr>
+    <tr><td>模块前缀</td><td>文件名首字母大写</td><td><code>Motor_</code> <code>Encoder_</code> <code>Gray_</code> <code>Track_</code></td></tr>
+    <tr><td>初始化</td><td><code>Xxx_Init()</code> 只调一次</td><td><code>Gray_Init()</code></td></tr>
+    <tr><td>周期任务</td><td><code>Xxx_Update()</code> / <code>Xxx_Task()</code></td><td><code>Encoder_Update(dt)</code> <code>UI_Task()</code></td></tr>
+    <tr><td>取数据</td><td><code>Xxx_GetYyy()</code>，返回 const 或值</td><td><code>Encoder_GetVL()</code></td></tr>
+    <tr><td>设参数</td><td><code>Xxx_SetYyy()</code></td><td><code>Motor_Set()</code></td></tr>
+    <tr><td>内部变量</td><td><code>s_</code> 前缀 + 全小写下划线</td><td><code>s_pid_head</code> <code>s_seg_s</code></td></tr>
+    <tr><td>宏常量</td><td>全大写，单位写进名字</td><td><code>DEF_V_ARC</code> <code>TRACK_W_MM</code> <code>CTRL_HEARTBEAT_MS</code></td></tr>
+    <tr><td>类型</td><td><code>_t</code> 后缀</td><td><code>PID_t</code> <code>Seg_t</code> <code>Pose_t</code></td></tr>
+  </table>
+  </div>
+  <div class="tip">
+    <b>单位写进名字，能省掉一半 bug</b>
+    <code>v_arc</code> 是 mm/s 还是 m/s？<code>pos</code> 是 mm 还是格？<code>HEAD_I_GATE_DEG</code> 一看就知道是度。
+    这套代码里所有带 <code>_MM</code> / <code>_MS</code> / <code>_DEG</code> / <code>_US</code> 后缀的宏都在做这件事。
+  </div>
+
+  <h2 id="manual">"照着手册写代码"的四步法</h2>
+  <p>这是嵌入式最核心的手艺：给你一个器件手册，怎么把它变成 C 代码。固定四步，一步都不能跳。</p>
+
+  <div class="steps">
+    <li><b>第一步：找引脚和复用功能</b><br>
+      先确定这个功能只能用哪几个脚。比如编码器必须接定时器的 CH1/CH2；USART2 只能是 PA2/PA3。<br>
+      <span class="small muted">查什么：手册的"引脚定义 / 复用功能映射表" + 你板子的原理图。这一步定错了，后面全白写。</span></li>
+
+    <li><b>第二步：找时钟</b><br>
+      这个外设挂在 APB1 还是 APB2？独立看门狗用 LSI？ADC 的时钟从 PCLK2 分频？<br>
+      <span class="small muted">查什么：手册的"复位与时钟控制 RCC"章节 + 时钟树图。忘了开时钟是新手第一号 bug（写寄存器没反应，读回来是 0）。</span></li>
+
+    <li><b>第三步：找工作模式</b><br>
+      定时器要做 PWM 还是编码器还是定时中断？这三种是完全不同的配置路径，但都用 TIM 外设。<br>
+      <span class="small muted">查什么：定时器章节前面的"功能描述"，先看框图再看寄存器。框图上每条通路都对应一组位。</span></li>
+
+    <li><b>第四步：填结构体 / 写寄存器</b><br>
+      到这一步才动键盘。每个结构体字段都能在寄存器表里找到对应位，<b>一边填一边对位</b>。<br>
+      <span class="small muted">写完后拿计算器验算一遍关键数值（PSC/ARR/BRR），这几个数错了波形就完全不对。</span></li>
+  </div>
+
+  <div class="card flat">
+    <h3 style="margin-top:0" id="sec7">举个完整例子：把"20kHz PWM"从手册推成代码</h3>
+    <div class="table-wrap">
+    <table>
+      <tr><th>问题</th><th>答案从哪来</th><th>结论</th></tr>
+      <tr><td>用哪个定时器？</td><td>引脚表：PA8 的复用功能里有 TIM1_CH1</td><td>TIM1 通道 1</td></tr>
+      <tr><td>时钟多少？</td><td>时钟树：APB2 不分频 = 96MHz</td><td>f_tim = 96MHz</td></tr>
+      <tr><td>PSC / ARR？</td><td>f = f_tim/((PSC+1)(ARR+1))</td><td>PSC=0, ARR=4799</td></tr>
+      <tr><td>怎么进 PWM 模式？</td><td>CHCTLR1 的 OC1M 位 = 110</td><td><code>TIM_OCMode_PWM1</code></td></tr>
+      <tr><td>输出使能？</td><td>CCER 的 CC1E 位</td><td><code>TIM_OutputState_Enable</code></td></tr>
+      <tr><td>为什么没波形？</td><td>TIM1 是高级定时器，BDTR 的 MOE 位管总输出</td><td>必须 <code>TIM_CtrlPWMOutputs</code></td></tr>
+      <tr><td>引脚怎么切？</td><td>GPIO 的 CFGHR 配置位 = 复用推挽</td><td><code>GPIO_Mode_AF_PP</code></td></tr>
+    </table>
+    </div>
+    <p class="small muted" style="margin:0">七行表格 = 一段 <code>Motor_Init()</code>。手册的作用就是让你能填出这张表，而不是背代码。</p>
+  </div>
+
+  <h2 id="module">一个新模块从 0 开始的骨架</h2>
+  <p>照这个模板写，速度最快也最不容易漏东西：</p>
+  <div class="code" data-src="s-newmod" data-title="新建模块的完整骨架（xxx.c + xxx.h）"></div>
+
+  <h2 id="trap">十个翻车点</h2>
+  <div class="table-wrap">
+  <table>
+    <tr><th>#</th><th>翻车方式</th><th>后果</th><th>怎么防</th></tr>
+    <tr><td>1</td><td>忘了开外设时钟</td><td>写寄存器没反应，读回 0</td><td>Init 第一行永远是 <code>RCC_...ClockCmd</code></td></tr>
+    <tr><td>2</td><td>结构体没清零就赋值</td><td>随机位被写进去，行为诡异</td><td><code>= {0}</code> 初始化，或先 <code>TIM_DeInit</code></td></tr>
+    <tr><td>3</td><td>Init 顺序不对，上电就动</td><td>车窜出去 / 烧驱动</td><td>先拉低使能脚，最后才切复用输出</td></tr>
+    <tr><td>4</td><td>中断里干重活</td><td>控制周期抖动、丢数据</td><td>中断只搬字节/置标志</td></tr>
+    <tr><td>5</td><td>死等循环没有超时</td><td>器件掉线 → 整机卡死 → 车撞墙</td><td>所有 while 都要有计数或时间上限</td></tr>
+    <tr><td>6</td><td>用 = 判断浮点相等</td><td>条件永不成立</td><td>比较差值，或直接比较大小</td></tr>
+    <tr><td>7</td><td>全局变量到处改</td><td>找不到谁改的</td><td>static + Get 接口</td></tr>
+    <tr><td>8</td><td>硬编码数字</td><td>换硬件要全项目搜</td><td>全部进 <code>board.h</code></td></tr>
+    <tr><td>9</td><td>先调参后测传感器</td><td>把传感器的错当成参数问题，越调越乱</td><td>先用自检命令确认数据对</td></tr>
+    <tr><td>10</td><td>一次改三个地方</td><td>不知道哪个起了作用</td><td>一次一个变量，改完跑三遍</td></tr>
+  </table>
+  </div>
+
+  <h2 id="plan">14 天计划</h2>
+  <p class="small muted">按每天 3~5 小时算。有基础可以压缩到 7 天，没碰过单片机建议拉到 21 天。勾选会存在浏览器里。</p>
+
+  <div class="table-wrap">
+  <table>
+    <tr><th>天</th><th>任务</th><th>验收</th></tr>
+    <tr><td>D1</td><td>装工具链（MounRiver Studio）、跑通官方 LED 例程、学会烧录和看串口</td><td>能改一行代码、烧进去、看到现象变化</td></tr>
+    <tr><td>D2</td><td>读 <code>board.h</code> + <a href="hardware.html">接线页</a>，把每根线接到位，量电压</td><td>12V/5V/3V3 正常，飞线接好</td></tr>
+    <tr><td>D3</td><td>里程碑 1~2：LED + TIM4 1ms + 串口打印</td><td>串口每秒出现一行 <code>t=1000</code></td></tr>
+    <tr><td>D4</td><td>里程碑 3：TIM1 PWM + TB6612 方向</td><td>示波器 20kHz，轮子按命令转</td></tr>
+    <tr><td>D5</td><td>里程碑 4：编码器（重点：4 倍频和回绕）</td><td><code>ODO</code> 推 10cm 约 76 个计数</td></tr>
+    <tr><td>D6</td><td>里程碑 5：速度环 PI + 前馈</td><td>架空目标 300mm/s，实测 300±15</td></tr>
+    <tr><td>D7</td><td>里程碑 6：ADC + 4051 分时采样</td><td><code>GRAY</code> 白黑差 &gt; 800</td></tr>
+    <tr><td>D8</td><td>里程碑 7：归一化 + 质心 + 循线 PD</td><td>纸条在探头下左右晃，车跟着转</td></tr>
+    <tr><td>D9</td><td>里程碑 8：软件 I2C + OLED</td><td>屏幕显示"嘻哈队"和两个速度</td></tr>
+    <tr><td>D10</td><td>里程碑 9：MPU6050 + 零偏标定</td><td>右转 90°，<code>IMU</code> 显示 +90±3</td></tr>
+    <tr><td>D11</td><td>里程碑 10：航向环 + 差速分配</td><td>直线走 1m，末端偏 &lt; 30mm</td></tr>
+    <tr><td>D12</td><td>里程碑 11：路线状态机（先只做题 1）</td><td>能自动从 A 走到 B 并停住</td></tr>
+    <tr><td>D13</td><td>里程碑 12：参数表 + Flash + 安全保护</td><td>蓝牙改参数、<code>SAVE</code>、断电重启参数还在</td></tr>
+    <tr><td>D14</td><td>整圈联调：题 2 / 题 3，按 <a href="debug.html">调参顺序</a> 一轮</td><td>题 3 能完整跑完一圈</td></tr>
+  </table>
+  </div>
+
+  <h2 id="ai">关于"用 AI 写"这件事</h2>
+  <div class="grid g2">
+    <div class="card flat" style="margin:0;border-color:rgba(52,211,153,.3)">
+      <span class="pill ok">AI 擅长的</span>
+      <ul class="small" style="margin-bottom:0">
+        <li>模板代码：GPIO/TIM/ADC 的初始化骨架</li>
+        <li>把你写好的逻辑检查一遍边界条件</li>
+        <li>解释手册里一段看不懂的英文</li>
+        <li>根据日志推断故障（<code>!! FAULT 2 STALL</code> 是什么意思）</li>
+        <li>帮你把重复的 if-else 改写成参数表</li>
+      </ul>
+    </div>
+    <div class="card flat" style="margin:0;border-color:rgba(251,113,133,.3)">
+      <span class="pill bad">AI 会害你的</span>
+      <ul class="small" style="margin-bottom:0">
+        <li>给你 STM32 的引脚和寄存器（这颗是 CH32V203，名字不一样）</li>
+        <li>编一个"看起来对"的 PID 参数 —— 参数必须实测</li>
+        <li>一次给你 800 行你没法验证的代码</li>
+        <li>把"应该是"当成"是"（它看不到你的板子）</li>
+      </ul>
+    </div>
+  </div>
+  <div class="tip">
+    <b>正确用法：小步、可验证</b>
+    一次只要一个函数的代码，而且要它说清"这段代码依赖哪些硬件配置"。拿到后<b>先自己读一遍</b>，
+    再单独烧进去验证。任何你验证不了的东西，都不要留在工程里 —— 那是给未来的自己埋雷。
+  </div>
+
+  <h2 id="next">写完之后</h2>
+  <p>代码能跑 ≠ 能拿分。下一步是 <a href="debug.html">调参与故障诊断</a>：把车放到真实场地上，
+  按固定顺序一个参数一个参数地修。<b>调车时间通常比写代码时间长一倍</b>，所以心里要有数。</p>
+  <p>如果你想把底层原理再夯实一遍，回到 <a href="theory.html">控制与几何速查</a>，那里每个公式都给了推导。</p>
+
+  <div class="card flat">
+    <h3 style="margin-top:0" id="sec8">最后一句</h3>
+    <p class="small" style="margin:0">这套代码不是一次写完的。它是先有一个只会直行的程序，然后加编码器、加速度环、加灰度、加航向、加路线，
+    一步一步长成现在这样的。<b>你不需要一次写出 3800 行，你只需要写出下一个 100 行，并且知道它是对的。</b></p>
+  </div>
+
+</div>
+</main>
+
+<script type="text/plain" id="s-static">
+/* xxx.c 顶部: 本文件私有的全部状态 */
+static uint16_t s_raw[8];            /* 原始值 */
+static float    s_value = 0.0f;      /* 换算后的物理量 */
+static uint8_t  s_ok = 0;            /* 器件在不在 */
+static uint32_t s_t_last = 0;        /* 上次更新时间 */
+
+/* 只读接口: 外面拿得到值, 拿不到指针, 更改不了 */
+float   Xxx_Value(void) { return s_value; }
+uint8_t Xxx_Ok(void)    { return s_ok; }
+</script>
+
+<script type="text/plain" id="s-table">
+typedef struct
+{
+    const char *name;       /* 蓝牙命令名 (大写) */
+    float      *val;        /* 指向结构体字段 */
+    float       min, max;   /* 合法范围 */
+    const char *note;       /* 屏幕/串口上显示的说明 */
+} ParamItem_t;
+
+static const ParamItem_t s_tab[] = {
+    { "VS",   &g_par.v_str,   50,  V_ABS_MAX, "直线速度 mm/s" },
+    { "VA",   &g_par.v_arc,   50,  V_ABS_MAX, "圆弧速度 mm/s" },
+    { "LKP",  &g_par.lkp,     0,   0.5f, "循线P rad/s/mm" },
+    { "PWM",  &g_par.pwm_lim, 10,  95.0f, "PWM上限 %" },
+    /* 加参数: 这里加一行 + 结构体加一个字段, 其它地方一行不用改 */
+};
+
+/* 查找: 线性扫描就够了, 29 个参数, 一次几十纳秒 */
+const ParamItem_t *Params_Find(const char *name)
+{
+    uint8_t i;
+    for (i = 0; i < TAB_N; i++)
+        if (strcmp(name, s_tab[i].name) == 0) return &s_tab[i];
+    return 0;
+}
+</script>
+
+<script type="text/plain" id="s-newmod">
+/* ============================================================
+ * xxx.h  —— 只放"外面需要知道的东西"
+ * ============================================================ */
+#ifndef __XXX_H
+#define __XXX_H
+#include "board.h"
+
+void      Xxx_Init(void);        /* 只调一次 */
+uint8_t   Xxx_Update(void);      /* 每周期调, 返回 0 = 这次失败 */
+float     Xxx_Value(void);       /* 只读 */
+uint8_t   Xxx_Ok(void);
+#endif
+
+/* ============================================================
+ * xxx.c  —— 实现 + 全部私有状态
+ * ============================================================ */
+#include "xxx.h"
+
+static uint8_t s_ok = 0;
+static float   s_value = 0.0f;
+
+static float Clamp(float v, float lo, float hi)
+{
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+void Xxx_Init(void)
+{
+    GPIO_InitTypeDef g = {0};
+
+    /* 1. 开时钟 (最容易忘) */
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB, ENABLE);
+
+    /* 2. 先写电平, 再配模式 —— 防止上电瞬间输出错误电平 */
+    PIN_XXX_PORT->BCR = PIN_XXX;
+    g.GPIO_Speed = GPIO_Speed_10MHz;
+    g.GPIO_Mode  = GPIO_Mode_Out_PP;
+    g.GPIO_Pin   = PIN_XXX;
+    GPIO_Init(PIN_XXX_PORT, &g);
+
+    /* 3. 探测器件在不在, 结果存起来让上层知道 */
+    s_ok = 1;
+}
+
+uint8_t Xxx_Update(void)
+{
+    if (!s_ok) return 0;
+
+    /* 4. 读 -> 换算成物理量 -> 滤波 */
+    s_value = Clamp(s_value, 0.0f, 100.0f);
+    return 1;
+}
+
+float   Xxx_Value(void) { return s_value; }
+uint8_t Xxx_Ok(void)    { return s_ok; }
+</script>
+
+<script src="assets/app.js"></script>
+<script>
+(function () {
+  var $ = Site.$;
+
+  /* ---------- 行数构成图 ---------- */
+  (function () {
+    var cv = document.getElementById("mixCv");
+    if (!cv) return;
+    var ctx = cv.getContext("2d");
+    function render() {
+      var dpr = window.devicePixelRatio || 1;
+      var W = cv.clientWidth, H = +cv.getAttribute("data-h") || 150;
+      cv.width = W * dpr; cv.height = H * dpr; cv.style.height = H + "px";
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, W, H);
+
+      var parts = [
+        { n: "注释与空行", v: 35, c: "#5d7189", x: "≈1320 行" },
+        { n: "硬件配置样板", v: 25, c: "#fbbf24", x: "≈940 行" },
+        { n: "真正的逻辑", v: 40, c: "#38bdf8", x: "≈1500 行" }
+      ];
+      var padL = 10, padR = 10, y = 34, hgt = 40, total = W - padL - padR;
+      var acc = padL;
+      ctx.font = "12px Consolas,monospace";
+      parts.forEach(function (p, i) {
+        var w = total * p.v / 100;
+        ctx.fillStyle = p.c;
+        ctx.globalAlpha = 0.85;
+        ctx.fillRect(acc, y, w - 3, hgt);
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = "#0b0f17";
+        ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        if (w > 70) ctx.fillText(p.v + "%", acc + w / 2, y + hgt / 2);
+        // legend
+        ctx.fillStyle = p.c;
+        ctx.fillRect(padL + i * (total / 3), y + hgt + 26, 10, 10);
+        ctx.fillStyle = "#9fb0c8"; ctx.textAlign = "left";
+        ctx.fillText(p.n + "  " + p.x, padL + i * (total / 3) + 16, y + hgt + 32);
+        acc += w;
+      });
+      ctx.fillStyle = "#3a4a63";
+      ctx.fillRect(padL, y + hgt + 62, total, 1);
+      ctx.fillStyle = "#6c7f9a"; ctx.textAlign = "left";
+      ctx.fillText("约 3762 行 .c  +  约 1200 行 .h", padL, y + hgt + 82);
+    }
+    render();
+    var ro = window.ResizeObserver ? new ResizeObserver(render) : null;
+    if (ro) ro.observe(cv); else window.addEventListener("resize", render);
+  })();
+
+  /* ---------- 里程碑详情 ---------- */
+  var MS = {
+    1: { t: "点亮 LED", how: "配 PB0 为推挽输出，写高。就这一件事。",
+      check: "LED 亮。不亮就先量电压，别急着改代码。",
+      stuck: "时钟没开（GPIOB 的 RCC）→ 或者 LED 是低电平点亮（看 board.h 的 LED_ON_LEVEL）。",
+      code: "约 20 行，一晚上都不到。" },
+    2: { t: "1ms 节拍 + 串口", how: "TIM4：PSC 让计数到 1MHz，ARR=999 产生 1ms 中断；中断里只做 s_ms++ 和置标志。串口先用最简单的轮询发送打印，跑通了再改中断+环形缓冲。",
+      check: "串口每秒出现一行 t=1000、t=2000，数字均匀增长。",
+      stuck: "数跳得太快/太慢 → 定时器时钟算错（APB1 分频后定时器是 PCLK1×2）；串口乱码 → 波特率或时钟没更新（SystemCoreClockUpdate）。",
+      code: "timer.c 114 行 + bt.c 141 行。这是全系统的时间地基，值得花一整天。" },
+    3: { t: "PWM 出波形", how: "TIM1 的 PSC=0 / ARR=4799 / PWM1 模式，CCR 先给一半。先把 STBY 和方向脚单独测通，再接 PWM。",
+      check: "示波器或逻辑分析仪：PA8 是 20kHz、50% 方波；改 CCR 占空比跟着变；轮子转。",
+      stuck: "没波形 → 90% 是忘了 TIM_CtrlPWMOutputs（MOE 位）。轮子不转 → 方向脚或 STBY 没拉高。",
+      code: "motor.c 里 Init + Apply 约 100 行。" },
+    4: { t: "编码器读数", how: "TIM2/TIM3 配编码器模式 TI12，GPIO 上拉输入，IC 滤波开到 6。读 CNT，用 int16 差分累加。",
+      check: "发 ODO，手往前推轮子，左右计数都为正且增加；推 10cm 大约 76 个计数（π×65/1560×10cm）。",
+      stuck: "计数为 0 → 编码器没供电（要 3V3 不是 5V）或 A/B 线接错；计数为负 → 改 ENC_DIR_L/R；计数乱跳 → IC 滤波没开。",
+      code: "encoder.c 93 行，短但每个字节都有用。" },
+    5: { t: "速度闭环", how: "先只加前馈 SFF（让实际速度接近目标），再加 P，最后加一点点 I 消静差。一次只改一个参数。",
+      check: "架空，目标 300mm/s，实测稳定在 300±15；给阶跃目标时不振荡、2 秒内到位。",
+      stuck: "车一给命令就抖 → KP 太大或 I 太大；永远差 20mm/s → 前馈不够；起步打滑 → 加斜率限制。",
+      code: "pid.c 56 行 + 调用它的 20 行。**不要跳过这一步。**" },
+    6: { t: "灰度读数", how: "3 根地址线选通 74HC4051，切通道后等 25µs，丢第一次采样，再平均两次。ADC 采样时间拉长到 239.5 周期。",
+      check: "发 GRAY，白纸上 8 路 raw 都在 300~1300，黑线上都掉到 200 以下，差值 &gt; 800。",
+      stuck: "8 路全一样 → 地址线没接对或 OUT 没接到 PA5（那根飞线！）；读数全 0 → ADC 没校准或通道号错。",
+      code: "gray.c 的采集部分约 110 行。" },
+    7: { t: "循线转向", how: "用 (i-3.5)×间距 加权求质心，得到横向偏差 mm；PD 算出角速度；差速分配。先在地上贴一条直线黑胶带试。",
+      check: "拿一张黑纸条在探头下来回晃，两个轮子跟着左右差速转；纸条居中时两轮同速。",
+      stuck: "车原地绕圈 → 加权门限太低，背景噪声把位置拉到 +28mm（调 LINE_WEIGHT_TH）；转向反了 → GRAY_DIR 改成 -1。",
+      code: "约 80 行。到这里你已经有一个\"会跟线\"的车了。" },
+    8: { t: "软件 I2C + OLED", how: "先只写 Probe（发一个地址看有没有 ACK），能探测到再写完整时序。SSD1306 先只做清屏和写一个像素。",
+      check: "屏幕全黑（清屏成功）→ 画一个点 → 显示一行 ASCII → 再显示汉字。",
+      stuck: "没反应 → SDA 必须是开漏输出（不然读不到 ACK）；地址 0x78/0x7A 试两次；SCL/SDA 接反（这套代码会自动识别）。",
+      code: "i2c_soft.c 105 行 + oled.c 242 行。**先做能显示，别做花哨界面。**" },
+    9: { t: "MPU6050 航向", how: "先读 WHO_AM_I 确认在；再配 0x6B/0x1A/0x1B；静止 1 秒累加求零偏；之后积分。",
+      check: "发 IMU：显示 who=0x68；静止时航向不漂（10 秒内 &lt; 1°）；手转 90° 显示约 +90。",
+      stuck: "转右显示负 → GYRO_DIR 改 -1；静止也一直漂 → 零偏没标定或标定时车动了；找不到 → 地址或接线。",
+      code: "imu.c 148 行。" },
+    10: { t: "航向闭环", how: "航向误差 → PD → 角速度 → 差速分配。先只在地上走 1 米直线，不加任何路线逻辑。",
+      check: "从起点走 1m，末端横向偏差 &lt; 30mm；用手推歪车头，它能自己拐回来。",
+      stuck: "走 S 形 → Kd 太小或 Kp 太大；总是偏一侧 → 加一点点 I（注意门控，误差大时不积分）；越走越歪 → 陀螺零偏。",
+      code: "约 100 行（复用 PID + 差速分配）。" },
+    11: { t: "路线状态机", how: "把赛道拆成 4 段（直线/弧/直线/弧），每段知道自己\"怎么走\"和\"什么时候算到点\"。第一版只要题 1（A→B 一条直线）。",
+      check: "车从 A 出发，走到黑线（弧的起点）自动停住。",
+      stuck: "停太早 → 到点判据太松（要有\"离开起点线 + 至少走 200mm + 连续 4 帧\"）；冲出场地 → 兜底里程没设或 FW 不对。",
+      code: "track.c 398 行。这是全项目最需要\"想清楚再写\"的文件。" },
+    12: { t: "参数系统 + 安全", how: "把散落的数字抽成 g_par + 参数表；加 Flash 保存；加限幅/死区/斜率/堵转/心跳。",
+      check: "蓝牙发 LKP:0.05 立刻生效；SAVE 后断电重启参数还在；堵住轮子 400ms 报 STALL 并断电。",
+      stuck: "Flash 读出来是乱的 → CH32V203 擦除后不是 0xFF，必须用 magic+校验和判断；参数改了没效果 → 查这个参数是不是只在初始化时读了一次。",
+      code: "params.c 226 行 + 各处保护约 200 行。**这一步做完才敢上真车。**" }
+  };
+
+  Site.$$("#msTable tr[data-ms]").forEach(function (tr) {
+    tr.style.cursor = "pointer";
+    tr.addEventListener("click", function () {
+      var d = MS[tr.getAttribute("data-ms")];
+      Site.$$("#msTable tr[data-ms]").forEach(function (x) { x.style.background = ""; });
+      tr.style.background = "rgba(56,189,248,.10)";
+      $("#msDetail").innerHTML =
+        '<h3 style="margin:0 0 8px">里程碑 ' + tr.getAttribute("data-ms") + " · " + d.t + "</h3>" +
+        '<p style="margin:0 0 8px"><b>怎么做：</b>' + d.how + "</p>" +
+        '<p style="margin:0 0 8px"><b>验收：</b>' + d.check + "</p>" +
+        '<div class="warn" style="margin:8px 0"><b>卡住了先查</b>' + d.stuck + "</div>" +
+        '<p class="small muted" style="margin:0">代码量：' + d.code + "</p>";
+    });
+  });
+  // 默认展开第一个
+  var first = document.querySelector('#msTable tr[data-ms="1"]');
+  if (first) first.click();
+})();
+</script>
+</body>
+</html>

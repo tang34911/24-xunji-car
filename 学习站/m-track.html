@@ -1,0 +1,1543 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 8 · 赛道几何与位姿 · 循迹小车拆解</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="m-track">
+<div id="sidebar"></div>
+<button id="mobileBtn">☰</button>
+<div id="toc"></div>
+
+<main id="main">
+<div class="wrap">
+
+  <div class="topbar">
+    <div class="crumb">模块 08 / 10 · <b>决策层</b></div>
+    <div class="spacer"></div>
+    <span class="pill">track.c</span><span class="pill gray">SEG_LINE + SEG_ARC</span><span class="pill gray">位姿积分</span>
+  </div>
+
+  <h1>赛道几何与位姿</h1>
+  <p class="muted">这一节没有寄存器可以点灯 —— 它是车脑子里那张地图。地图画偏 5mm，车就在 D 点擦着线冲出去；
+     里程算偏 3%，四圈下来就差半米。所以这一层最重要的不是"算得准"，而是"算不准的时候还能跑完"。</p>
+
+  <div class="card">
+    <h2 id="role" style="margin-top:0">1. 它到底要解决什么</h2>
+    <p>场地长这样：上下两条直线<b>地上什么都没有</b>，只有左右两个半圆弧画了黑线（<code>board.h</code> 第 3 节的原话）。
+       于是车在直线段上是闭着眼睛开的 —— 没有任何传感器告诉你"偏了没有"，只能靠陀螺的航向和编码器的里程自己推。
+       到了弧上才重新有东西可看。</p>
+    <p>这一层要干三件事：</p>
+    <ul>
+      <li><b>把题目翻译成一条由"段"组成的路</b>（<code>Seg_t</code>）：哪段是直线、哪段是弧、多长、朝哪个方向、左转右转。</li>
+      <li><b>每一步算清自己在哪</b>（<code>Pose_Update</code>）：x、y、yaw、总里程 dist。</li>
+      <li><b>每一拍判断"这一段走完没有"</b>：完了就切下一段，同时告诉上层"接下来怎么转、开多快"（<code>Guide_t</code>）。</li>
+    </ul>
+
+    <div class="table-wrap">
+    <table>
+      <tr><th>题目</th><th>路线</th><th>分段序列</th><th>探头走过的总长</th><th>真正的难点</th></tr>
+      <tr><td>题 1</td><td>A→B</td><td><code>LINE A-B</code></td><td>1000mm</td><td>全程没有线，到 B 就得停，多冲 10cm 就出场地</td></tr>
+      <tr><td>题 2</td><td>A-B-C-D-A</td><td><code>LINE</code> <code>ARC</code> <code>LINE</code> <code>ARC</code></td><td>4262mm</td><td>两个弧都右转；两段直线没有线，全靠航向</td></tr>
+      <tr><td>题 3</td><td>A→C→B→D→A</td><td><code>LINE</code> <code>ARC</code> <code>LINE</code> <code>ARC</code></td><td>4669mm</td><td>对角线是斜着插进弧里的，四个角都是约 34° 的折角</td></tr>
+      <tr><td>题 4</td><td>题 3 跑 LAPS 圈</td><td>同题 3，循环</td><td>4669 × 4 = 18677mm</td><td>误差会累积，出弧那一下的航向每圈都得对得上</td></tr>
+    </table>
+    </div>
+    <p class="small muted">表里的长度按 <code>board.h</code> 默认值 FW=1000、FR=360 算，并且已经算进了 AIM 内收（第 5.6 节）。
+      直线是 1000.2mm 而不是整 1000，就是这个原因。</p>
+
+    <div class="note">
+      <b>本模块最重要的一句结论：里程不可信，事件可信</b>
+      编码器里程实测误差 2.5%（<code>board.h</code> 里记着：按 1560 计数算出来 975mm，实际 1000mm）。
+      跑一圈 4.7m 就是 117mm 的偏差，四圈就是半米。所以"到没到点"绝对不能写成 <code>if (dist &gt; 1000)</code>。
+      这段代码从头到尾没有一个到点判断是纯里程的 —— 唯一按里程判的那条"兜底"还留了 5% + 150mm 的余量。
+      真正的到点信号来自灰度：<b>直线上"第一次看见黑线"，弧上"线没了"</b>。
+    </div>
+  </div>
+
+  <h2 id="geo">2. 几何/数学模型</h2>
+  <p>先把坐标系钉死，后面所有公式都靠它：</p>
+  <ul>
+    <li>原点在 A，<b>x 向右</b>（A→B 方向），<b>y 向下</b>（A→D 方向）。</li>
+    <li>航向 <code>yaw</code>：0 = 朝 B（+x），<b>右转为正</b>，单位 rad。</li>
+    <li>坐标约定和屏幕坐标完全一致（屏幕的 y 也是向下），所以位姿积分不用翻 y：<code>x += ds·cos(yaw)</code>、<code>y += ds·sin(yaw)</code>。</li>
+  </ul>
+  <p>为什么"右转为正"正好和"y 向下"配成一对：坐标轴从 +x 转向 +y（向下）就是屏幕上的顺时针，也就是车的右转。
+     如果 y 向上，右转就得写成负号，全项目每一处三角函数都要多一个负号 —— 那才是真的坑。</p>
+
+  <div class="table-wrap">
+  <table>
+    <tr><th>名字</th><th>坐标</th><th>怎么来的 / 说明</th></tr>
+    <tr><td>A</td><td>(0, 0)</td><td>起点，发车时车头朝 B</td></tr>
+    <tr><td>B</td><td>(W, 0)</td><td>右弧起点</td></tr>
+    <tr><td>C</td><td>(W, 2R)</td><td>右弧终点</td></tr>
+    <tr><td>D</td><td>(0, 2R)</td><td>左弧起点，也是左弧终点</td></tr>
+    <tr><td>右弧圆心</td><td>(W, R)</td><td>B、C 的中点；半圆的两个端点相距 2R，圆心就是中点</td></tr>
+    <tr><td>左弧圆心</td><td>(0, R)</td><td>D、A 的中点；两段弧拼起来是一个"跑道"形</td></tr>
+  </table>
+  </div>
+  <p>默认 W = 1000mm、R = 360mm，所以场地是 1000 × 720 的跑道，右边鼓出 360、左边鼓出 360。
+     整条跑道（题 2）的周长 = 两条直边 + 两个半圆 = 2W + 2πR = 2000 + 2262 = 4262mm。</p>
+
+  <div class="card flat">
+    <div class="btnrow" id="geoBtns">
+      <button class="btn primary" data-mode="1">题 1 · A→B</button>
+      <button class="btn" data-mode="2">题 2 · 两弧都右转</button>
+      <button class="btn" data-mode="3">题 3 · 对角线 + 左转弧</button>
+    </div>
+    <div class="fig">
+      <canvas id="geoCv" data-h="440"></canvas>
+      <div class="cap">粗亮线 = 地上真的画了黑线的两段半圆弧；细虚线 = 地上没线的直边；青色折线 = 程序生成的路线（终点已经按 AIM 往圆心收过）</div>
+    </div>
+    <div class="out" id="geoOut"></div>
+  </div>
+
+  <h3 id="sec1">三条路线到底差在哪</h3>
+  <p><b>题 1</b>：只有 A→B 一段。看起来最简单，其实最难 —— 全程 1m 没有任何反馈，
+     唯一的到点信号是"探头压到 B 点上那段弧的端点"。所以题 1 的成绩完全取决于航向准不准。</p>
+  <p><b>题 2</b>：A→B 直行 → B→C 沿右弧右转 180° → C→D 直行 → D→A 沿左弧右转 180°。
+     注意两段直线几乎就是弧的切线（进入角只有 1.15°），所以进弧只要收一点点 aim。</p>
+  <p><b>题 3</b>：A→C 斜线（对角线）→ C→B 沿右弧<b>左转</b> 180°（从 C 绕右侧回到 B）→ B→D 斜线 → D→A 沿左弧右转 180°。
+     对角线和水方向的夹角是 atan(2R/W) = 35.75°，而弧在端点处的切线是水平的 —— 所以在 C 点，
+     车头方向（33.8°）和弧的切线方向（0°）差了 34°，在 B 点又差一次。</p>
+  <div class="warn">
+    <b>题 3 的四个角是"折角"，不是"切点"</b>
+    车不可能瞬间转 34°，它是靠灰度一看到线就猛打方向"拽"上弯道的。这解释了 <code>board.h</code> 里那条奇怪的记录：
+    题 3 的弧实际要转 <b>190~195°</b> 而不是 180° —— 多出来的十几度就是入弧那一下的过渡。
+    也解释了为什么 <code>ARC_MAX_TURN_DEG</code> 是 270° 而不是 180°：留了 90° 的余量。
+  </div>
+
+  <h2 id="data">3. 结构与数据流</h2>
+  <p>track.c 对外只有四个动词：<code>Track_Begin()</code> 摆路线、<code>Pose_Update()</code> 喂里程、
+     <code>Track_Step()</code> 走一拍、<code>Pose_Get()</code> 读位姿。上层 <code>control.c</code> 每 10ms 调一次。</p>
+
+  <div class="flow">
+    <span class="b">编码器 dl/dr</span><i>→</i><span class="b">Pose_Update()</span><i>→</i><span class="b">s_pose x/y/yaw/dist</span><i>→</i>
+    <span class="b">Track_Step(on_line, all_white, dt)</span><i>→</i><span class="b">Guide_t g</span><i>→</i>
+    <span class="b">航向环 / 循线环</span><i>→</i><span class="b">ω</span><i>→</i><span class="b">差速分配</span><i>→</i>
+    <span class="b">速度环</span><i>→</i><span class="b">Motor_Set</span>
+  </div>
+  <p>注意 <code>Track_Step()</code> 只做<b>决策</b>，它不碰电机、不碰 PID，甚至连"转向"都只是告诉上层用哪种控制器
+     （<code>g-&gt;steer</code>）。真正算 PWM 的是 <code>control.c</code>。这样切分的好处是：路线逻辑可以离线跑仿真，
+     不需要电机和灰度。</p>
+
+  <h3 id="sec2">Seg_t：一段路要记哪些东西</h3>
+  <div class="table-wrap">
+  <table>
+    <tr><th>字段</th><th>谁写</th><th>含义</th><th>谁读 / 为什么需要</th></tr>
+    <tr><td><code>type</code></td><td>AddLine / AddArc</td><td>0 = 直线 <code>SEG_LINE</code>，1 = 弧 <code>SEG_ARC</code></td><td>Track_Step 的第一层分支就看它，两种走法完全不同</td></tr>
+    <tr><td><code>from</code> <code>to</code></td><td>同上</td><td>'A'..'D'</td><td><code>to</code> 就是到点时打印的那个字母；<code>Track_NextPoint()</code> 返回它</td></tr>
+    <tr><td><code>x0 y0</code></td><td>PointXY</td><td>段起点（mm）</td><td>直线拿来算方向向量；弧拿来算入弧角度</td></tr>
+    <tr><td><code>x1 y1</code></td><td>AddLine 会改写</td><td>段终点。直线的终点<b>可能已经被 AIM 往里挪过</b></td><td>LOS 瞄准、出弧后反推轮轴位置都靠它</td></tr>
+    <tr><td><code>len</code></td><td>AddLine / AddArc</td><td>直线：内收后的真实长度；弧：<code>πR</code></td><td>兜底判断和末端减速用。注意弧的 len 是<b>线上</b>的长度，不是车真正走的</td></tr>
+    <tr><td><code>turn</code></td><td>AddArc</td><td>+1 右转，−1 左转</td><td>曲率前馈的符号、出弧补偿的符号</td></tr>
+    <tr><td><code>exit_yaw</code></td><td>AddArc</td><td>弧出口的切线方向</td><td>题 2 的 B→C 是 π，D→A 是 0</td></tr>
+    <tr><td><code>dir</code></td><td>AddLine</td><td>直线方向 <code>atan2(dy,dx)</code></td><td>锁航向制导时，它就是目标航向</td></tr>
+    <tr><td><code>line_no</code></td><td>AddLine</td><td>第几条直线（1/2）</td><td>选 <code>trim1</code> / <code>trim2</code>：两条直线的机械偏差不一样</td></tr>
+  </table>
+  </div>
+
+  <h3 id="sec3">Guide_t：一拍算完，交给上层的东西</h3>
+  <div class="table-wrap">
+  <table>
+    <tr><th>字段</th><th>含义</th><th>上层拿它干什么</th></tr>
+    <tr><td><code>steer</code></td><td>0 = 航向 PD，1 = 灰度循线 + 前馈，2 = 保持上一拍</td><td>选哪个 PID、要不要重置</td></tr>
+    <tr><td><code>yaw_ref</code></td><td>航向模式的目标航向（已经展开到当前 yaw 附近）</td><td>航向环的误差 = <code>yaw_ref − yaw</code></td></tr>
+    <tr><td><code>omega_ff</code></td><td>弧的曲率前馈 rad/s</td><td>循线环的输出再加上它</td></tr>
+    <tr><td><code>v_ref</code></td><td>目标速度 mm/s（还没乘速度档）</td><td>乘档位、过加速度限制，再给差速分配</td></tr>
+    <tr><td><code>event</code></td><td>本拍到达的点，0 = 没有</td><td>打印 <code>PT B</code> / 闪 LED</td></tr>
+    <tr><td><code>done</code></td><td>1 = 全部跑完</td><td>短路刹车、进 ST_DONE</td></tr>
+    <tr><td><code>fault</code></td><td><code>TRK_F_LOST</code> 中途丢线 / <code>TRK_F_NOARC</code> 找不到弧</td><td>停车，不原地转圈</td></tr>
+    <tr><td><code>blind</code></td><td>1 = 这次到点是按里程走够了，<b>没看到线</b></td><td>日志里最该盯的一行：出现它就说明 FW 或 aim 不对</td></tr>
+    <tr><td><code>left_line</code></td><td>直线到点时：中途见过全白（真的离开了起点线）</td><td>排查"起步就判到点"</td></tr>
+    <tr><td><code>seg_mm</code></td><td>到点时本段走了多少 mm</td><td>题 1 跑完可以拿它当 FW 的实测值（<code>FW:</code> 命令就是干这个的）</td></tr>
+    <tr><td><code>arc_r</code> / <code>arc_deg</code></td><td>出弧时估出来的弧半径和本段转角</td><td>FR 标定；也是判断"这次弧走得对不对"的唯一量化依据</td></tr>
+  </table>
+  </div>
+
+  <h3 id="sec4">模块内部的状态</h3>
+  <div class="table-wrap">
+  <table>
+    <tr><th>变量</th><th>作用</th></tr>
+    <tr><td><code>s_idx / s_nseg</code></td><td>现在在第几段 / 一共几段。到点判断的第一件事就是 <code>&amp;s_seg[s_idx]</code></td></tr>
+    <tr><td><code>s_lap / s_laps</code></td><td>第几圈 / 一共几圈。<code>last</code> 这个标志 = 最后一段且最后一圈</td></tr>
+    <tr><td><code>s_seg_s / s_seg_d0</code></td><td>本段已走 mm = <code>pose.dist − s_seg_d0</code>。切段时把 d0 记成当前总里程</td></tr>
+    <tr><td><code>s_seg_yaw0</code></td><td>本段起点时的航向，估 FR 时算"转过多少度"要用</td></tr>
+    <tr><td><code>s_left_line / s_hit_n / s_left_at</code></td><td>直线的三层到点判据专用的三个状态</td></tr>
+    <tr><td><code>s_lost_ms / s_acquired</code></td><td>弧上全白持续了多久 / 这一段有没有真正见过线（决定报 LOST 还是 NOARC）</td></tr>
+    <tr><td><code>s_fr_m / s_fr_s1..t2</code></td><td>FR 在线估计：转过 30° 和 135° 那两个时刻的里程和角度</td></tr>
+  </table>
+  </div>
+
+  <h2 id="basis">4. 依据（手册/理论）</h2>
+  <p>这个模块是全项目最"数学"的一节，但它几乎没有一条是从手册上抄来的 —— 手册只管外设。
+     真正撑着它的是下面这些东西：</p>
+  <div class="table-wrap">
+  <table>
+    <tr><th>依据</th><th>具体内容</th><th>在本模块的哪里用</th></tr>
+    <tr><td>编译配置</td><td><code>-march=rv32imacxw -mabi=ilp32</code>（工程 obj/makefile 原样）</td><td>没有 <code>f</code> 扩展、ABI 是 ilp32 不是 ilp32f ⇒ <b>没有硬件浮点</b>，每个 float 乘除都是软件库</td></tr>
+    <tr><td>Flash 预算</td><td>64KB Flash / 20KB RAM，配 <code>-Os</code> + newlib-nano</td><td>所以不能用 <code>sinf/cosf/atan2f/sqrtf</code>：光一个 sinf 就是 1KB 级别，还拖着浮点库</td></tr>
+    <tr><td>非完整约束（自行车模型）</td><td>轮子不能侧滑 ⇒ 后轴速度方向 = 车身方向</td><td>位姿只能用 yaw 推进；也正是第 5.5 节推 δ 的出发点</td></tr>
+    <tr><td>圆的性质</td><td>弦与切线的夹角、圆心角</td><td>δ = asin(L/R)、轮轴走内圈 r = √(R²−L²)、AIM 内收</td></tr>
+    <tr><td>泰勒展开余项</td><td>sin 展到 x⁹，余项 ≤ x¹¹/11!</td><td>F_Sin（第 5.2 节）</td></tr>
+    <tr><td>Newton 迭代</td><td>解 r² = x 时二次收敛，误差每步平方</td><td>F_Sqrt（第 5.4 节）</td></tr>
+    <tr><td>IEEE-754 编码</td><td>指数位右移一位 = 指数除以 2</td><td>F_Sqrt 的魔数初值</td></tr>
+    <tr><td>参考实现</td><td>5 份参考代码的直线段全是"锁绝对航向"</td><td><code>DEF_GUIDE_MODE 0.0f</code> 跟它们保持一致，LOS 只作为可选项留着</td></tr>
+  </table>
+  </div>
+  <div class="tip">
+    <b>为什么值得自己写数学函数</b>
+    这不是"炫技"，是预算问题。64KB 里已经装了 OLED 中文字库、蓝牙命令表、参数表、五六个模块的代码；
+    而 sin/cos/atan2/sqrt 这四个函数，标准库版本每个都要几百字节到 1KB，还要把整个浮点支持拖进来。
+    手写这 5 个函数一共不到 60 行，精度还够（下面会算），这就是这笔账的算法。
+    代价是：<b>它们只保证在"输入范围内"正确</b>，输入一个 1e30 进去就是垃圾。所以调用前必须确保参数有界。
+  </div>
+
+  <h2 id="math">5. 关键公式推导</h2>
+
+  <h3 id="sec5">5.1 中点法：只差半步，为什么误差差三个数量级</h3>
+  <p>位姿积分要做的是把一串"这一小步走了 ds、航向转了多少"累加成位置。两种写法：</p>
+  <div class="out" style="margin:12px 0">
+欧拉法：  x += ds·cos(yaw)        yaw 先不动，用<b>这一步开始时</b>的航向
+          y += ds·sin(yaw)
+          yaw += dyaw
+
+中点法：  mid = yaw + dyaw/2      用<b>这一步中间</b>的航向
+          x += ds·cos(mid)
+          y += ds·sin(mid)
+          yaw += dyaw
+</div>
+  <p>差别看起来微不足道，但可以严格算出来。设车匀速走一段圆弧，总转角 θ，分成 N 步，每步转 dθ = θ/N，
+     第 k 步的航向是 k·dθ。用复数写（e^{iθ} 就是一个方向），位置就是所有小位移的和：</p>
+  <div class="out" style="margin:12px 0">
+欧拉：  S_E = Σ ds·e^{i·k·dθ}   = ds·(1 − e^{i·N·dθ}) / (1 − e^{i·dθ})
+              = R·dθ · e^{i(θ/2 − dθ/2)} · sin(θ/2) / sin(dθ/2)
+
+中点：  S_M = Σ ds·e^{i(k+1/2)·dθ} = R·dθ · e^{i·θ/2} · sin(θ/2) / sin(dθ/2)
+
+精确：  S   = ∫ R·e^{iθ} dθ = 2R·sin(θ/2) · e^{iθ/2}
+</div>
+  <p>把 dθ/(2·sin(dθ/2)) ≈ 1 + dθ²/24 代进去就能看到：</p>
+  <ul>
+    <li><b>中点法只剩一个径向的缩放误差</b>（dθ²/24，二阶），方向完全正确。换句话说，<b>在恒定曲率下中点法是精确的</b>。</li>
+    <li><b>欧拉法多了一个 e^{−i·dθ/2} 的相位</b>，也就是整体"落在后面半个步长"。纯相位误差，大小 = 弦长 × dθ/2。</li>
+  </ul>
+  <p>代入本项目的数：R=360、v=300mm/s、dt=10ms ⇒ dθ = v·dt/R = 0.00833 rad = 0.477°，
+     180° 弧的弦长 = 2R = 720mm ⇒ 欧拉误差 = 720 × 0.00833/2 = <b>3.0mm</b>，中点 = 0.002mm。
+     差了三个数量级，而且欧拉误差<b>和 dt 成正比</b>：</p>
+  <div class="table-wrap">
+  <table>
+    <tr><th>控制周期 dt</th><th>每步走 ds</th><th>每步转角 dθ</th><th>欧拉法在 180° 弧上的终点误差</th><th>中点法</th></tr>
+    <tr><td>10ms</td><td>3.0mm</td><td>0.477°</td><td>3.0mm</td><td>0.002mm</td></tr>
+    <tr><td>20ms</td><td>6.0mm</td><td>0.955°</td><td>6.0mm</td><td>0.008mm</td></tr>
+    <tr><td>50ms</td><td>15.0mm</td><td>2.39°</td><td>15.0mm</td><td>0.05mm</td></tr>
+  </table>
+  </div>
+  <div class="ok">
+    <b>但别高兴太早</b>
+    这 3mm 是"假设轮子绝对对称、陀螺绝对没有零偏"时的误差。真实世界里：左右轮直径差 1% ⇒ 每米 10mm；
+    陀螺零偏 0.5°/s ⇒ 跑 20 秒偏 10°，1m 直线上就是 173mm。
+    <b>位姿误差的瓶颈从来不是积分方法</b>，这也是为什么代码里到处是"用几何把误差清零"（出弧 snap）和"用事件代替里程"（到点判断）。
+  </div>
+
+  <h3 id="sec6">5.2 F_Sin：泰勒展到 x⁹ 够不够</h3>
+  <p>sin 的麦克劳林级数：</p>
+  <div class="out" style="margin:12px 0">
+sin x = x − x³/3! + x⁵/5! − x⁷/7! + x⁹/9! − R₁₁,     |R₁₁| ≤ x¹¹/11!
+</div>
+  <p>所以在 |x| ≤ π/2 上，最坏情况（x = π/2）：|R₁₁| ≤ (1.5708)¹¹ / 39916800 ≈ 3.6×10⁻⁶。
+     实测扫一遍整个区间，最大误差 3.5×10⁻⁶，和理论完全一致。</p>
+  <p>关键在<b>"必须先折回去"</b>：如果直接用 x = π 算，误差是 1.4×10⁻²，差了 4000 倍。
+     代码里的两句折返就是干这个：</p>
+  <div class="out" style="margin:12px 0">
+if (x &gt;  π/2) x =  π − x      sin(π − x) = sin x
+if (x &lt; −π/2) x = −π − x      sin(−π − x) = sin x
+</div>
+  <p>还有一个细节：<code>x·(1 − x²/6·(1 − x²/20·(1 − x²/42·(1 − x²/72))))</code> 这种嵌套写法（Horner 形式）
+     只要 4 次除法 + 4 次乘法；按项展开写要另外算 x³、x⁵… 再分别乘系数，多出一半的运算。
+     在软浮点上，一次乘法就是几十个周期。</p>
+  <p>3.5×10⁻⁶ 的角度误差，在 1000mm 上造成 0.0035mm 的位置误差 —— 比轮子打滑小三个数量级，完全不用管。</p>
+
+  <h3 id="sec7">5.3 F_Atan2：为什么五项多项式能到 10⁻⁵</h3>
+  <p>atan 在 1 附近收敛很慢（泰勒在 z=1 处要几百项），所以不能用泰勒，要用<b>极小极大（minimax）拟合</b>：
+     在 [0,1] 上找一条多项式，让最大误差最小。误差被均匀摊到整个区间，而不是都堆在端点。</p>
+  <p>步骤是这样的：</p>
+  <ol>
+    <li>取 <code>z = min(|x|,|y|) / max(|x|,|y|)</code>，这样 z 一定落在 [0,1]，不用管象限。</li>
+    <li>用奇函数的性质，只拟合 atan(z) = z·P(z²)，P 是 z² 的四次多项式。</li>
+    <li>四个象限用四行修正补回来：<code>ay&gt;ax</code> 时 a = π/2 − a；<code>x&lt;0</code> 时 a = π − a；<code>y&lt;0</code> 时 a = −a。</li>
+  </ol>
+  <p>实测扫 20 万个点，最大误差 <b>1.15×10⁻⁵ rad = 0.00066°</b>。换算成 1000mm 上的横向误差是 0.0115mm。
+     对比一下：陀螺零偏带来的航向误差是它的几百倍。<b>所以这里的精度是"够用就好"的典型</b>。</p>
+  <p>代码里 <code>if (ax &lt; 1e-9f &amp;&amp; ay &lt; 1e-9f) return 0.0f;</code> 这一行是防止 (0,0) 时除零。</p>
+
+  <h3 id="sec8">5.4 F_Sqrt：魔数初值 + 3 次牛顿</h3>
+  <p>要算 √x，等价于解 f(r) = r² − x = 0。牛顿迭代：</p>
+  <div class="out" style="margin:12px 0">
+r ← r − (r² − x)/(2r) = (r + x/r)/2
+误差传播：ε ← ε²/2      （二次收敛：每迭代一次，有效位数翻倍）
+</div>
+  <p>初值从哪来？IEEE-754 的 float 布局是 <code>[符号1][指数8][尾数23]</code>，数值约等于 2^(e−127)·(1+m)。
+     开方就是"指数除以 2"。把整数的位模式右移一位，正好等于指数除以 2（尾数被顺带移进了指数的最低位，当作小数用）——
+     这就是"魔数"的全部原理。剩下的是修正常数：</p>
+  <div class="out" style="margin:12px 0">
+u.i = 0x1FBD1DF5 + (u.i &gt;&gt; 1)
+</div>
+  <p>0x1FBD1DF5 = 0x3F800000/2 − 0x0002E20B，那个减掉的 0x2E20B 就是补偿"指数移出去的小数部分"。
+     不修的话最大相对误差约 6%，修完约 3.4%。然后：</p>
+  <div class="table-wrap">
+  <table>
+    <tr><th>迭代次数</th><th>最大相对误差</th><th>x = 1518400（题 3 对角线平方）时</th></tr>
+    <tr><td>0（只用魔数）</td><td>3.4×10⁻²</td><td>1232 → 误差 42mm</td></tr>
+    <tr><td>1</td><td>5.8×10⁻⁴</td><td>误差 0.7mm</td></tr>
+    <tr><td>2</td><td>1.7×10⁻⁷</td><td>误差 0.0002mm</td></tr>
+    <tr><td>3（代码用的）</td><td>6.9×10⁻⁸（实测，已经是 float 的 1 ulp）</td><td>误差 0.0001mm</td></tr>
+  </table>
+  </div>
+  <p>为什么留 3 次而不是 1 次：<code>F_Sqrt</code> 不只用来算位置，还算<b>段长</b>，而段长会进 <code>atan2</code> 变成方向。
+     方向差 0.001 rad 在 1m 上就是 1mm。多两次乘除只要几十个周期，不值得省。</p>
+
+  <h3 id="sec9">5.5 出弧航向补偿：δ = asin(L/R) 是怎么来的</h3>
+  <p>循线时，压在黑线上的是<b>探头</b>（轮轴前方 L = 100mm），而里程计算的是<b>轮轴</b>。所以轮轴走的不是半径 R 的圆，
+     是一个更小的同心圆。这个"更小"和"车头方向偏了多少"，可以严格推出来。</p>
+  <p>记号：O 圆心，P 探头（|OP| = R 恒成立），A 轮轴，u 车身方向，L = |AP|。稳态绕圈时车身以角速度 ω 转。</p>
+  <div class="out" style="margin:12px 0">
+① 非完整约束：轮轴速度只能沿车身方向    Ȧ = v·u
+② A 也是以同样的 ω 绕 O 转（P、A 是刚体）  Ȧ = i·ω·A         （i 表示 +90° 旋转）
+   ⇒ v·u = i·ω·A  ⇒  u ∥ i·A  ⇒  <b>车身方向切于"轮轴圆"</b>
+③ P = A + L·u = A·(1 + i·L/a)，其中 a = |A|
+   ⇒ |P|² = a² + L²  ⇒  <b>a = √(R² − L²)</b>
+④ 由 ③ 的相位：(1 + i·L/a) 的角度是 atan(L/a)
+   ⇒ 车身方向比 P 点的切线<b>落后</b> δ = atan(L/a) = <b>asin(L/R)</b>
+</div>
+  <p>代入：L = 100、R = 360 ⇒ a = 345.8mm，δ = 16.13°；题目给的 R = 400 ⇒ δ = 14.48°。
+     （代码注释里写"仿真实测 12°"，是因为仿真里车还在往内切，没到纯稳态。理论值就是 asin(L/R)。）</p>
+  <div class="warn">
+    <b>这两个后果，一个都不能忽略</b>
+    <b>里程</b>：轮轴走一圈弧是 πa = 1086.5mm，不是 πR = 1131mm，差 44mm。拿 πR 当弧长去算到点，会晚 44mm。<br>
+    <b>航向</b>：出弧那一刻车头比切线偏 δ，接着按这个航向走 1m，横向偏 sin(16.13°)×1000 = <b>278mm</b> —— 直接出界。
+    所以 <code>ArcExitYaw()</code> 一定要把 δ 减掉，而且位置也要按"探头在线尾"反推回来（<code>SnapAtArcExit()</code>）。
+  </div>
+
+  <h3 id="sec10">5.6 AIM 内收：为什么是 50mm，为什么切线进弧只收 0.4 倍</h3>
+  <p>直线的终点 B 正好是弧的端点。假设车的实际轨迹比理想轨迹往外偏了 e，那么在 B 附近，
+     探头是以"从圆外擦过"的方式经过弧的起点 —— <b>灰度可能一帧都碰不到线</b>。
+     仿真里题 3 在 D 点就是这么丢的（代码注释里的原话：车稍微偏到圆外一点点，灰度就永远碰不到线）。</p>
+  <p>把终点往圆心方向挪 aim，等于强制车头在离圆心 R − aim 的地方就"进入圆内"。
+     之后无论横向怎么偏，它都必须从圆<b>内</b>往外穿过黑线 —— 只要穿过，就一定看得见。
+     aim = 50mm 时，终点离圆心 310mm（= R − 50），比 R 小整整 50mm；而实测直线跑完 1m 的横向偏差是 26mm
+     （<code>board.h</code> 里记的"只有 P 时航向偏 1.5°，1m 偏 26mm"），50mm 留了将近两倍余量。</p>
+  <p>反过来，aim 也不能太大：收得越多，车越早拐弯，弧的入口就越不对。而且题 2 的直线方向本来就和切线只差 1.15°，
+     收 50mm 会把入射点往圆心拽 50mm，等于提前贴到弧上，<b>见线太晚</b>（车已经压过去了）。所以：</p>
+  <div class="table-wrap">
+  <table>
+    <tr><th>进弧方式</th><th>收多少</th><th>为什么</th></tr>
+    <tr><td>切线进弧（题 1/题 2）</td><td>0.4 × aim = 20mm</td><td>方向本来就对，只补一点横向偏差，不改变入口位置</td></tr>
+    <tr><td>对角线进弧（题 3/题 4）</td><td>aim = 50mm</td><td>以 34° 斜插进来，横向偏差最大，必须收满才保证一定撞上线</td></tr>
+  </table>
+  </div>
+  <p>顺带一个副作用：内收会让段长和方向都变一点点。题 2 的 A→B 变成 1000.2mm / 1.146°，
+     题 3 的对角线从 1232.23mm / 35.75° 变成 1203.70mm / 33.82°。段长变短不影响什么（到点靠灰度），
+     但<b>方向变了 1.9°</b>，这就是为什么题 3 的直线段需要 trim 微调。</p>
+
+  <h3 id="sec11">5.7 到点判据的预算：每个数字都是被坑出来的</h3>
+  <p>直线段的判据是三层的，顺序不能换：</p>
+  <div class="out" style="margin:12px 0">
+① 先确认"已经离开起点线"：见过全白  或  本段已走 ≥ LINE_LEAVE_MM = 150mm
+② 再确认"走了足够远"：     本段已走 − 离开时的里程 ≥ LINE_MIN_TRAVEL_MM = 200mm
+③ 最后才认"碰到新线"：     连续 LINE_HIT_FRAMES = 4 帧边沿命中，且投影位置 &gt; 80% 段长
+兜底：投影位置 ≥ 1.05×段长 + 150mm（最后一段只 +100mm）
+</div>
+  <div class="table-wrap">
+  <table>
+    <tr><th>数字</th><th>为什么是这个数</th></tr>
+    <tr><td>150mm（离开）</td><td>发车时探头通常正压在 A 点的弧端点上。不先"离开"，第一拍就判到点。给 150 而不是等全白，是因为场地比校准白纸暗的时候可能一直读不到"全白"</td></tr>
+    <tr><td>200mm（最少走）</td><td>起点线到"真正的新线"之间至少要隔这么远。题 2 的直线 1000mm，1/5 处之前不可能有新线</td></tr>
+    <tr><td>4 帧（40ms）</td><td>场地中间有折痕/透印，实测只闪 1~2 帧。21:28 那次就是被折痕骗了，车停在场地中间报"到 B"</td></tr>
+    <tr><td>80%（ARM 系数）</td><td>50% 处正好是场地中线，折痕最多的地方。走过 80% 才认线</td></tr>
+    <tr><td>1.05 + 150mm</td><td>里程误差实测 &lt;3%，1.05 给了 50mm 余量；150mm 是探头偏移 + 减速距离。最后一段只 +100mm，因为题 1 到 B 就要停，冲出去就出场地</td></tr>
+  </table>
+  </div>
+  <p>弧段的判据简单得多，因为它有真信号：</p>
+  <div class="out" style="margin:12px 0">
+连续全白 ≥ ARC_EXIT_WHITE_MS = 100ms   且   本段已走 ≥ ARC_MIN_MM = 400mm   ⇒ 出弧（线尾）
+全白但没走够 400mm：             先保持上一拍的转向继续找
+这种"找线"超过 LINE_LOST_HOLD_MS = 500ms ⇒ 停车（TRK_F_LOST）
+本段转角 &gt; ARC_MAX_TURN_DEG = 270°       ⇒ 判定在空白处绕圈 ⇒ 停车
+</div>
+  <p>100ms = 10 拍：比"1 帧"稳（探头过缝、车身抖动会闪一两拍），比"500ms"快（300mm/s 下 500ms 就是 150mm 的误差）。
+     400mm 是防止刚入弧时探头还在空白处就判出弧（半圆弧长 1086mm，400mm 才走到 37%）。
+     270° 是给题 3 留的余量：正常要转 190~195°，21:28 那次转了 340°。</p>
+
+  <h2 id="code">6. 代码逐段拆</h2>
+
+  <h3 id="sec12">6.1 位姿积分：11 行，整个导航的地基</h3>
+  <p>这就是第 5.1 节那个中点法的实现。注意 <code>mid</code> 用的是<b>加上半个转角之后</b>的航向。</p>
+  <div class="code" data-src="snip-pose" data-title="track.c · Pose_Update()  第 79–87 行"></div>
+  <div class="steps">
+    <li><b><code>ds = 0.5*(dl+dr)</code></b>：左右轮各走多远，取平均就是车中心走多远。这一步隐含了"轮距不影响前进距离"的假设，对的。</li>
+    <li><b><code>mid = yaw + 0.5*dyaw</code></b>：中点法的全部秘密就在这半行。先别急着把 <code>yaw</code> 加上去，用中间值算位移。</li>
+    <li><b><code>dist += |ds|</code></b>：总里程只增不减。倒车（本题禁止）不应该让"已走里程"变小，否则 <code>s_seg_s = dist − d0</code> 会退回去，到点判断就乱了。</li>
+    <li><b><code>yaw</code> 连续累加、不回绕</b>：<code>track.h</code> 里明确写了"yaw 连续累加，不回绕（rad）"。因为 <code>F_Wrap</code> 在比较时才用，存的时候保持连续，算"转过多少度"（估 FR）才不会在 ±π 处跳变。</li>
+  </div>
+
+  <h3 id="sec13">6.2 五个手写数学函数：省的是 Flash，不是算力</h3>
+  <div class="code" data-src="snip-math" data-title="track.c · F_Wrap / F_Sin / F_Cos / F_Atan2 / F_Sqrt  第 19–66 行"></div>
+  <div class="table-wrap">
+  <table>
+    <tr><th>函数</th><th>做法</th><th>实测最大误差</th><th>为什么这么做</th></tr>
+    <tr><td><code>F_Wrap</code></td><td><code>while</code> 加减 2π</td><td>0（除浮点舍入）</td><td>角度只会差一两圈，<code>while</code> 最多转 1~2 次；用 <code>fmod</code> 要链接 libm 还慢</td></tr>
+    <tr><td><code>F_Sin</code></td><td>折到 [−π/2,π/2] + 泰勒到 x⁹</td><td>3.5×10⁻⁶</td><td>不折的话误差 4000 倍；Horner 嵌套省 4 次乘法</td></tr>
+    <tr><td><code>F_Cos</code></td><td><code>F_Sin(x + π/2)</code></td><td>3.5×10⁻⁶</td><td>省一个函数、省一份代码</td></tr>
+    <tr><td><code>F_Atan2</code></td><td>折到 z∈[0,1] + 四次多项式 + 象限修正</td><td>1.15×10⁻⁵ rad</td><td>atan 的泰勒在 1 附近太慢，必须用 minimax</td></tr>
+    <tr><td><code>F_Sqrt</code></td><td>魔数初值 + 3 次牛顿</td><td>6.9×10⁻⁸（1 ulp）</td><td>没有硬件开方，也没有 libm</td></tr>
+  </table>
+  </div>
+  <div class="note">
+    <b>一个容易忽略的坑：这些函数只对"正常范围"的输入负责</b>
+    <code>F_Sin</code> 里那个 <code>while</code> 遇到 1e30 会转到天荒地老。所以传进去的角度必须先用 <code>F_Wrap</code> 过一遍，
+    而且上游不能出现"yaw 累加了 1000 圈还没归零"这种事。<code>F_Sqrt</code> 里那句 <code>if (x &lt;= 0) return 0</code> 也是同理：
+    负数的平方根在实数域没有意义，返回 0 比返回 NaN 好 —— 至少车还能停下来。
+  </div>
+
+  <h3 id="sec14">6.3 AddLine：AIM 内收就是这三行</h3>
+  <p>这段的关键是：<b>终点被改了</b>，而且改完之后段长和方向都是用新终点重算的。</p>
+  <div class="code" data-src="snip-addline" data-title="track.c · AddLine()  第 121–146 行"></div>
+  <div class="steps">
+    <li><b><code>PointXY(a/b, ...)</code></b> 先把字母变成坐标。四个点写死在一个 switch 里，改场地只改 <code>g_par.field_w / field_r</code>。</li>
+    <li><b><code>dx = cx − x1, dy = cy − y1</code></b>：从终点指向圆心。注意是<b>终点减圆心</b>的方向，不是反过来 —— 这一步决定了是"往里收"还是"往外推"。</li>
+    <li><b><code>k = F_Sqrt(dx²+dy²)</code></b> 归一化。加一句 <code>if (k &gt; 1.0f)</code> 是防止圆心和终点重合（除零）。实际不会，但代价只有一次比较。</li>
+    <li><b><code>x1 += aim*dx/k</code></b>：沿单位方向走 aim。一个 <code>aim</code> 同时管了距离和方向，不用乘三角函数。</li>
+    <li><b>重新算 len 和 dir</b>：这两行是重点。很多人内收完忘了重算，结果方向还是老方向、长度还是老长度，车会朝着"内收前的终点"跑。</li>
+    <li><b><code>line_no = ++s_line_cnt</code></b>：给上层选 trim 用的。第几条直线由 <code>Track_Begin</code> 里的调用顺序决定。</li>
+  </div>
+
+  <h3 id="sec15">6.4 Track_Begin：路线就是一张表</h3>
+  <div class="code" data-src="snip-begin" data-title="track.c · Track_Begin()  第 160–201 行"></div>
+  <div class="table-wrap">
+  <table>
+    <tr><th>mode</th><th>段 0</th><th>段 1</th><th>段 2</th><th>段 3</th></tr>
+    <tr><td>1</td><td>LINE A→B（aim 20）</td><td>—</td><td>—</td><td>—</td></tr>
+    <tr><td>2</td><td>LINE A→B（aim 20）</td><td>ARC B→C turn=+1 exit=π</td><td>LINE C→D（aim 20）</td><td>ARC D→A turn=+1 exit=0</td></tr>
+    <tr><td>3</td><td>LINE A→C（aim 50）</td><td>ARC C→B turn=−1 exit=π</td><td>LINE B→D（aim 50）</td><td>ARC D→A turn=+1 exit=0</td></tr>
+    <tr><td>4</td><td colspan="4">和 3 完全一样，只是 <code>s_laps = g_par.laps</code>，跑完一段从头再来</td></tr>
+  </table>
+  </div>
+  <p>几个细节：</p>
+  <ul>
+    <li><b><code>mode</code> 越界就当 2</b>：按键抖动、蓝牙发个 0 过来，不能让它跑进 <code>else</code> 分支里生成一条不存在的路线。</li>
+    <li><b>两条弧的 <code>exit_yaw</code> 是写死的</b>：B→C 出去要朝左（π），D→A 出去要朝右（0）。因为弧是半圆，出口切线一定是水平的，没必要算。</li>
+    <li><b><code>s_laps</code> 只对 mode 4 生效</b>：<code>(uint8_t)(g_par.laps + 0.5f)</code> 是四舍五入（<code>laps</code> 是 float 参数，蓝牙可以发 3.7）。</li>
+    <li><b>最后一堆清零</b>：<code>s_idx / s_seg_s / s_left_line / s_hit_n / s_lost_ms / s_acquired</code> 全部复位，然后 <code>Gray_EdgeReset()</code> 把灰度的背景基线也清掉。少清一个，下一局的第一次到点判断就是脏的。</li>
+    <li><b><code>Pose_Reset(0.0f)</code></b>：车放在 A 点、车头朝 B。这就是"发车时车必须摆正"的代码体现 —— 摆歪 5°，1m 后就是 90mm。</li>
+  </ul>
+
+  <h3 id="sec16">6.5 直线分支：两套制导 + 三层到点判据</h3>
+  <p>这是全模块最长的一段，也是最值得逐行读的一段。</p>
+  <div class="code" data-src="snip-line" data-title="track.c · Track_Step() 直线分支  第 263–327 行"></div>
+
+  <p><b>先看两种制导。</b><code>g_par.guide &lt; 0.5</code> 走的是"锁绝对航向"，否则走 LOS。</p>
+  <div class="table-wrap">
+  <table>
+    <tr><th></th><th>锁绝对航向（默认，<code>guide=0</code>）</th><th>LOS（<code>guide=1</code>）</th></tr>
+    <tr><td>目标</td><td>本段几何方向 <code>dir</code> + 微调</td><td>轨迹上"投影点前方 los mm"那个点</td></tr>
+    <tr><td>误差</td><td><code>dir − yaw</code>，只和航向有关</td><td><code>atan2(目标点−车) − yaw</code>，和位置也有关</td></tr>
+    <tr><td>横向偏了会怎样</td><td><b>不修正</b>，一直偏着走（但方向绝对不歪）</td><td><b>斜着切回来</b>，会收敛</td></tr>
+    <tr><td>依赖什么</td><td>陀螺的<b>角度</b>准（零偏小）</td><td>陀螺的<b>角度</b> + 里程的<b>位置</b>都准</td></tr>
+    <tr><td>怕什么</td><td>发车时车摆歪、被撞了一下</td><td>里程比例误差（2.5%）、AIM 让终点偏了</td></tr>
+    <tr><td>为什么默认是它</td><td colspan="2">5 份参考代码全是这么做的（<code>board.h</code> 的 <code>DEF_GUIDE_MODE</code> 写着这句话）；直线只有 1m，起点是人工摆正的，横向偏差本来就小；而 LOS 一旦里程不准，瞄准点就跑到隔壁去了</td></tr>
+  </table>
+  </div>
+
+  <div class="card flat">
+    <h3 style="margin-top:0" id="sec17">横向偏差怎么收敛：锁航向 vs LOS</h3>
+    <p class="small">起点故意摆偏，让车带着横向偏差出发。锁航向（<code>guide=0</code>）对横向偏差<b>完全不修正</b>；
+       LOS 会瞄准前方 <code>los</code> 处那个点，把偏差拉回来 —— 但收敛多快、会不会冲过头，取决于前视距离 <code>los</code> 和航向增益 <code>hkp</code> 的比值（下面的阻尼比公式）。</p>
+    <div class="ctrl">
+      <div class="row"><label>初始横向偏差</label><input id="lOff" type="range" min="-60" max="60" step="5" value="30"><span class="val" data-for="lOff" data-unit=" mm"></span></div>
+      <div class="row"><label>LOS 前视距离</label><input id="lLos" type="range" min="80" max="400" step="10" value="150"><span class="val" data-for="lLos" data-unit=" mm"></span></div>
+      <div class="row"><label>航向环 Kd</label><input id="lKd" type="range" min="0" max="1" step="0.05" value="0.15"><span class="val" data-for="lKd" data-dec="2"></span></div>
+    </div>
+    <div class="fig">
+      <canvas id="losCv" data-h="250"></canvas>
+    </div>
+    <div class="out" id="losOut"></div>
+  </div>
+
+  <p><b>再看 <code>sensor</code> 这个名字。</b><code>sensor = along + g_par.ahead</code>，<code>along</code> 是轮轴在轨迹上的投影，
+     加上探头在轮轴前方 100mm，就是<b>探头在轨迹上的位置</b>。为什么不用 <code>s_seg_s</code>（本段已走里程）？
+     因为 <code>s_seg_s</code> 是"走过的距离"，而 <code>along</code> 是"投影到轨迹上的距离" —— 车斜着走的时候两者不等，
+     用后者判断"探头到没到终点"才准。</p>
+
+  <p><b>末端减速</b>：<code>remain = len − sensor</code>，最后 300mm 从 <code>v_str</code> 线性降到 <code>v_appr</code>。
+     一步跳变会让车点头、打滑，而打滑意味着里程突然变多 —— 到点判断就偏了。</p>
+
+  <p><b>航向偏得多先减速</b>：<code>scale = 1 − |err|</code>，下限 0.3。误差 0.2 rad（11°）时速度只剩 80%，
+     0.7 rad 时降到 30%。道理很简单：转不过来的速度就是撞墙的速度。</p>
+
+  <p><b>三层到点判据</b>逐行看（对应第 5.7 节的预算表）：</p>
+  <div class="steps">
+    <li><b><code>if (!s_left_line &amp;&amp; (all_white || s_seg_s &gt;= LINE_LEAVE_MM))</code></b><br>
+      两个条件满足任意一个就算"离开起点线"：真的看到全白了，或者已经走了 150mm。后者是为了场地偏暗时也能过 ——
+      不能因为读不到"全白"就永远不发车。</li>
+    <li><b><code>s_hit_n = (Gray_EdgeHit() &amp;&amp; s_left_line &amp;&amp; sensor &gt;= LINE_ARM_FRAC*len) ? n+1 : 0</code></b><br>
+      三个条件同时成立才加一帧，否则<b>立刻清零</b>。注意清零是"任何一帧不满足就归零"，不是"慢慢衰减" —— 这就是"连续 4 帧"的实现。
+      <code>Gray_EdgeHit()</code> 是灰度模块的边沿检测，不是简单的阈值：它和每一路自己的背景比，所以场地变暗也不受影响。</li>
+    <li><b><code>(s_hit_n &gt;= 4 &amp;&amp; s_seg_s − s_left_at &gt;= 200)</code></b><br>
+      帧数和里程必须<b>同时</b>满足。只满足帧数（第一拍到点就是 4 帧？不可能，因为 <code>s_left_line</code> 还没置位）；
+      只满足里程则说明是兜底。</li>
+    <li><b><code>|| sensor &gt;= (last ? len+100 : len*1.05+150)</code></b><br>
+      兜底。为什么最后一段更紧：题 1 到 B 就得停，多冲 10cm 就出场地；而中间段宁可多走一点也不能漏掉真正的线。</li>
+    <li><b><code>g-&gt;blind = (s_hit_n &lt; LINE_HIT_FRAMES)</code></b><br>
+      这一行是排障的核心。blind=1 意味着"这次到点是按里程猜的" —— 日志里看到它，就该去查 FW 和 aim 了。</li>
+  </div>
+
+  <h3 id="sec18">6.6 弧分支：循线 + 前馈 + 三个保护</h3>
+  <div class="code" data-src="snip-arc" data-title="track.c · Track_Step() 弧分支  第 328–388 行"></div>
+  <div class="steps">
+    <li><b><code>v_arc</code>，入弧先慢</b>：前 150mm 用 <code>v_appr</code>。因为刚进弧时车头方向和切线还差着几十度（题 3），
+      这时候速度高就是"甩出去"。</li>
+    <li><b><code>omega_ff = turn * v / field_r * arc_ff</code></b>：曲率前馈。<code>turn</code> 管方向，
+      <code>v/R</code> 是"走半径 R 的圆需要的角速度"，<code>arc_ff</code> 是个可以蓝牙关掉的系数（<code>AFF:0</code>）。
+      注意这里用的是 <code>v_arc</code>（没乘速度档），所以 <code>control.c</code> 里还要按实际车速再缩放一次（第 6.7 节的 <code>ArcFF()</code>）。</li>
+    <li><b>FR 在线估计</b>：记录"车头转过 30°"和"转过 135°"这两个时刻的本段里程与角度，然后
+      <code>r = Δs/Δθ</code>、<code>R = √(r²+L²)</code>。为什么取 30°~135° 这一段：两头都不要 ——
+      刚入弧时是折角过渡（题 3 要转 190°），快出弧时探头可能已经离开线。</li>
+    <li><b>270° 保护</b>：转角超了就报 <code>TRK_F_LOST</code> 停车。这是防止"在空白处绕圈"——21:28 那次转了 340° 还在转。</li>
+    <li><b>全白 100ms 且走了 400mm ⇒ 出弧</b>：这时才去算 <code>arc_deg</code> 和 <code>arc_r</code>，
+      然后 <code>SnapAtArcExit()</code>（下一节）把位姿拉回几何真值，再 <code>NextSeg()</code>。</li>
+    <li><b>全白但不到 400mm</b>：<code>STEER_HOLD</code> —— 保持上一拍的转向继续找。方向不变、速度不变，等于"沿着刚才的弧往前摸"。
+      500ms 还摸不到就停车，绝不在场地上原地打转。</li>
+    <li><b>有线的正常情况</b>：<code>s_lost_ms = 0</code> 且 <code>s_acquired = 1</code>。
+      <code>s_acquired</code> 决定后面报的是 LOST（曾经见过线，中途丢了）还是 NOARC（到了弧的起点却从来没见过线）——
+      这两个故障码对应完全不同的排查方向。</li>
+  </div>
+
+  <h3 id="sec19">6.7 出弧校正：用已知几何把累计误差清零</h3>
+  <div class="code" data-src="snip-exit" data-title="track.c · ArcExitYaw() / SnapAtArcExit()  第 223–251 行"></div>
+  <p><code>ArcExitYaw()</code> 就是第 5.5 节那个公式。注意它用的是 <code>F_Atan2(L, F_Sqrt(R*R − L*L))</code>
+     而不是直接 <code>asin(L/R)</code>：两者数学上相等，但 atan2 版本在 L ≥ R 时不会跑进非法定义域，
+     而且项目里本来就有 atan2、没有 asin。前面那句 <code>(L &lt; R) ? ... : 0.0f</code> 是第二道保险。</p>
+  <p><code>SnapAtArcExit()</code> 干了两件事，都很"不讲道理"但都对：</p>
+  <ul>
+    <li><b>航向直接吸到几何真值</b>：<code>s_pose.yaw += k*(want − yaw)</code>，<code>k = 1</code>（没有 IMU 时）。
+      这不是滤波，这是"我知道正确答案，直接抄"。为什么敢：因为弧是半圆、半径已知、出弧点已知，
+      期望航向可以算得比陀螺积分准得多。</li>
+    <li><b>位置按"探头在线尾"反推</b>：<code>x = x1 − L·cos(yaw)</code>。此刻探头正压在线尾端点 <code>(x1,y1)</code>，
+      轮轴就在它后面 L 处。这一步把整段弧里累积的里程误差（轮轴走内圈比探头少 44.5mm + 2.5% 的比例误差）一次性清掉。</li>
+  </ul>
+  <p>注意 <code>k</code> 是分开算的：<b>位置永远按几何反推</b>（不管有没有 IMU），只有航向受 <code>k</code> 控制。
+     没有 IMU 时 <code>k = 1</code>，直接抄几何值 —— 因为编码器积出来的航向本来就不能信；
+     有 IMU 且 <code>YSN = 0</code>（默认）时 <code>k = 0</code>，航向<b>一点不拉</b>，完全信陀螺 ——
+     这是 board.h 里"参考 A 做法"的选择：陀螺的短期精度比几何更长，几何只用来清位置。
+     等题 4 跑 4 圈发现陀螺在漂，再把 <code>YSN</code> 开成 0.1~0.3 折中。</p>
+
+  <h3 id="sec20">6.8 NextSeg：切段顺序有讲究</h3>
+  <div class="code" data-src="snip-next" data-title="track.c · NextSeg()  第 203–221 行"></div>
+  <div class="steps">
+    <li><b>先取 <code>reached</code></b>：<code>s_seg[s_idx].to</code> 必须在 <code>s_idx++</code> 之前读，否则读到的是下一段的终点。</li>
+    <li><b>清场</b>：<code>s_seg_s / s_lost_ms / s_acquired / s_left_line / s_hit_n / s_left_at / s_fr_m</code> 全部归零，
+      <code>Gray_EdgeReset()</code> 也调一次。不重置 <code>s_hit_n</code>，下一段的直线第一节拍就可能判"到点"。</li>
+    <li><b><code>s_seg_d0 = s_pose.dist</code></b>：本段里程的基准。之后每拍 <code>s_seg_s = dist − d0</code>，
+      所以 <code>dist</code> 只增不减这件事在这里变成了"本段里程单调"。</li>
+    <li><b>圈数逻辑</b>：<code>s_idx &gt;= s_nseg</code> 时，要么全部跑完（<code>s_done = 1</code>，而且 <code>s_idx</code> 停在最后一段，
+      免得后面 <code>s_seg[s_idx]</code> 越界），要么回到第 0 段、圈数 +1。</li>
+  </div>
+
+  <h3 id="sec21">6.9 跑一遍：整条路线的动画</h3>
+  <p>下面这个动画用的是 <b>和上面完全相同的分段生成逻辑</b>（<code>PointXY / AddLine / AddArc</code> 逐行照搬），
+     运动部分是一个简化的闭环仿真：直线段用锁航向或 LOS 制导，弧段用"曲率前馈 + 探头偏差反馈"。
+     它不模拟 PID 的细节，但足够看清"车在直线段是盲走的、在弧上是被线拽着走的"这件事。</p>
+  <div class="card flat">
+    <div class="btnrow">
+      <button class="btn primary" id="aPlay">播放</button>
+      <button class="btn" id="aStep">单步一段</button>
+      <button class="btn" id="aReset">重置</button>
+      <span class="tag" id="aTag">题 2</span>
+    </div>
+    <div class="btnrow" id="aModeBtns">
+      <button class="btn" data-mode="1">题 1</button>
+      <button class="btn primary" data-mode="2">题 2</button>
+      <button class="btn" data-mode="3">题 3</button>
+    </div>
+    <div class="btnrow" id="aGuideBtns">
+      <button class="btn primary" data-guide="0">直线制导：锁航向</button>
+      <button class="btn" data-guide="1">直线制导：LOS</button>
+    </div>
+    <div class="ctrl">
+      <div class="row"><label>播放倍速</label><input id="aSpeed" type="range" min="0.5" max="2.5" step="0.5" value="1"><span class="val" data-for="aSpeed" data-unit="×"></span></div>
+    </div>
+    <div class="fig">
+      <canvas id="animCv" data-h="440"></canvas>
+      <div class="cap">黄点 = 灰度探头（轮轴前方 L=100mm）；弧上那条红线 = 探头相对黑线的横向偏差（毫米数见右侧）</div>
+    </div>
+    <div class="out" id="hud"></div>
+  </div>
+  <div class="note">
+    <b>动画里特意保留的三个真实细节</b>
+    ① 题 3 起步要拐 33.8°，车是"拐过去"的，不是瞬间转 —— 这一拐就带来了几十毫米的横向偏差，而锁航向不会修正它，
+    所以对角线是斜着偏过去的。<br>
+    ② 进入弧段后，探头偏差会显示成一个负数（车在圆内），然后被循线环拉回 0 附近 —— 这就是 AIM 内收的意义。<br>
+    ③ 出弧的一瞬间车上不再显示"循线"，接下来几米是盲走，航向就是出弧那一刻的航向 ± δ 修正的结果。
+  </div>
+
+  <h2 id="write">7. 你自己怎么写这个模块</h2>
+  <p>这一层最怕"一上来写全部"。按下面 9 步做，每一步都能单独验证，而且大部分能在地面上用卷尺验证。</p>
+
+  <div class="steps">
+    <li><b>先把场地量出来</b><br>
+      写一个 <code>PointXY(char p, float *x, float *y)</code>，把 W、R 作为参数。量的时候量<b>弧的两个端点之间</b>的距离当 W，
+      量弧的最高点到弦的距离当 R（不是量直径）。这两个数错了，后面全错，而且错得很隐蔽。</li>
+    <li><b>把路线写成表，先打印出来核对</b><br>
+      写 <code>AddLine/AddArc</code>，用串口把每段的 (len, dir, turn, exit_yaw) 打出来。手算一遍：
+      对角线应该是 1232mm / 35.75°，弧长 1130.97mm。对不上就是公式写错了。这一步不烧车，纯算。</li>
+    <li><b>位姿先只做直线</b><br>
+      让 <code>yaw</code> 固定为 0，只做 <code>x += ds</code>。推着车走 1m，看 <code>dist</code> 是不是 1000±30。
+      这一步验证的是编码器 CPR 和轮径，和 track.c 无关，但它是后面一切的基础。</li>
+    <li><b>加航向，做锁航向制导</b><br>
+      陀螺的 <code>dyaw</code> 接进来，用欧拉法先跑通。目标航向 = 段方向，误差 = <code>wrap(dir − yaw)</code>。
+      能跑完题 1 且停在 B 附近（±50mm），说明航向链路是通的。</li>
+    <li><b>把积分改成中点法</b><br>
+      只改两行（<code>mid</code> 和用它算位移）。肉眼看不出来，但跑到题 3 的四个角时，误差会差几十毫米。</li>
+    <li><b>到点判据先只写兜底</b><br>
+      只写"走过 1.05×len+150 就切段"。这样能先把题 2/3 跑通，验证几何和制导；
+      然后再把灰度事件加进来替换它。反过来做（先写事件）会让你分不清"没看到线"是灰度的问题还是路线的问题。</li>
+    <li><b>弧：先纯循线，再加前馈</b><br>
+      只写 <code>steer = STEER_LINE</code>，<code>omega_ff = 0</code>。纯靠灰度 PD 也能走完半圆，只是会往里切。
+      然后再加 <code>v/R</code> 前馈，你会看到"切内圈"的现象立刻消失。这个对比一定要自己做一次，否则你永远不知道前馈在干什么。</li>
+    <li><b>出弧补偿</b><br>
+      先只改航向（<code>exit_yaw − turn·δ</code>），跑题 2 看 D 点；再加上位置 snap。两次改动分开做，
+      因为"出弧后斜着跑"和"出弧后位置偏"是两个不同的现象。</li>
+    <li><b>题 3 和题 4</b><br>
+      加 AIM 内收（先 50mm），加 laps 循环。跑四圈的时候特别注意：每圈的航向是不是都在往同一个方向漂？
+      如果是，就该加 <code>trim_lap</code> 或者在出弧时多用一点几何修正（<code>yaw_snap</code>）。</li>
+  </div>
+
+  <div class="tip">
+    <b>一个能省三天时间的建议</b>
+    把 <code>Track_Step()</code> 写成一个<b>纯函数</b>：给它 (位姿, 灰度, dt)，它给你 Guide_t。
+    不要在里面读全局的电机、不要调用 <code>Motor_Set</code>。这样你可以写一个小程序，
+    把一条假的轨迹喂进去，在电脑上验证"到点判断对不对"，不用每次都把车放地上跑。
+    这个项目的 <code>Pose_t / Seg_t / Guide_t</code> 全用普通结构体、不碰硬件，就是为了这个。
+  </div>
+
+  <h2 id="ex">8. 练习</h2>
+
+  <h3 id="sec22">练习 1（手算，别开电脑）</h3>
+  <p>W = 1000、R = 360、aim = 50、L = 100。求题 3 四段的 <code>len</code> 和方向，
+     以及出弧时车头方向相对于切线的偏差 δ。再回答：为什么 B→D 的方向是 146.18°，而不是 180° − 35.75° = 144.25°？</p>
+  <details>
+    <summary>展开参考答案</summary>
+    <p><b>段 0：A→C，aim 50，圆心 (W,R) = (1000,360)</b><br>
+      终点原在 C(1000,720)，到圆心距离 360，单位方向 (0,−1)，内收 50 ⇒ 新终点 (1000, 670)。<br>
+      len = √(1000² + 670²) = <b>1203.70mm</b>，dir = atan(670/1000) = <b>33.82°</b>。</p>
+    <p><b>段 1：C→B，弧，左转</b><br>
+      len = πR = <b>1130.97mm</b>（几何），车实际走 π√(360²−100²) = <b>1086.46mm</b>。<br>
+      入弧时车头 33.82°，弧在 C 点的切线是 0°（水平向右）—— 这就是那个 34° 的折角。<br>
+      出口在 B，<code>exit_yaw = π</code>。</p>
+    <p><b>段 2：B→D，aim 50，圆心 (0,R) = (0,360)</b><br>
+      D(0,720) 到圆心距离 360，方向 (0,−1)，内收 ⇒ (0,670)。<br>
+      从 B(1000,0) 到 (0,670)：dx = −1000，dy = +670。<br>
+      len = <b>1203.70mm</b>，dir = atan2(670, −1000) = 180° − 33.82° = <b>146.18°</b>。</p>
+    <p><b>段 3：D→A，弧，右转</b>，len 同段 1，<code>exit_yaw = 0</code>。</p>
+    <p><b>δ</b> = asin(L/R) = asin(100/360) = <b>16.13°</b>；轮轴内圈半径 = √(360²−100²) = 345.83mm。</p>
+    <p><b>为什么不是 144.25°</b>：内收改变了角度。不收的时候对角线是 atan(720/1000) = 35.75°；
+      收了 50mm 之后 <b>y 从 720 掉到 670，x 不变</b>，所以角度变成 atan(670/1000) = 33.82°。
+      两个角各减了 1.93°。斜线变"平"了，方向自然更靠水平。</p>
+  </details>
+
+  <h3 id="sec23">练习 2（改代码）</h3>
+  <p>把"锁航向"那一支改成<b>前视距离随速度变</b>：<code>los = v · 0.4</code>（400mm/s 时是 160mm）。
+     要求保留原来的 trim 微调，并且不增加对 <code>Guide_t</code> 的改动。</p>
+  <details>
+    <summary>展开参考答案</summary>
+    <div class="code" data-src="snip-ex2" data-title="练习 · 速度自适应前视"></div>
+    <p>要点：<code>g-&gt;v_ref</code> 在这一拍还没算出来（它在下面才算），所以要么用上一拍的 <code>v_ref</code>，
+       要么直接拿参数里的 <code>g_par.v_str</code>。这里用后者，因为直线段的目标速度就是它（末端减速时前视短一点也无所谓）。
+       比例 0.4 来自"前视约等于 0.4 秒的行程"这个经验值 —— 车速翻倍，看的地方也要翻倍远，
+       否则同样的增益在高速下就会画龙。</p>
+  </details>
+
+  <h3 id="sec24">练习 3（判断）</h3>
+  <p>如果把 <code>LINE_HIT_FRAMES</code> 改成 1，会发生什么？如果把 <code>ARC_EXIT_WHITE_MS</code> 改成 20ms 呢？
+     如果 <code>ARC_MIN_MM</code> 改成 100mm 呢？</p>
+  <details>
+    <summary>展开参考答案</summary>
+    <p><b>LINE_HIT_FRAMES = 1</b>：场地中间的折痕、纸面透印，任意一帧就能判"到点"。21:28 实测过：
+      车停在场地中间报 <code>PT B</code>。这类误判的可怕之处是它<b>看起来像跑完了</b>，成绩单上却是"未完成"。</p>
+    <p><b>ARC_EXIT_WHITE_MS = 20ms</b>：两拍。探头过接缝、车身颠一下、灰度采样偶尔丢一帧，都会让 bmax 掉到
+      <code>LINE_OFF_TH</code> 以下。两拍全白就判出弧 ⇒ 车在弧中间切直线，直接冲出去。
+      100ms（10 拍）的代价是 300mm/s 下多走 30mm，可以接受。</p>
+    <p><b>ARC_MIN_MM = 100mm</b>：入弧时探头可能还在弧起点附近的空白处（题 3 尤其明显，车是从圆内往外穿的），
+      这时候全白 100ms 就判出弧，等于刚进弧就退出。400mm 是"至少走过 37% 的弧"这个经验值。</p>
+    <p>共同规律：<b>所有"确认型"判据（到点、出弧、丢线）都需要一段持续时间或一段距离的冗余</b>，
+      单帧事件只能用来做"辅助信息"，不能用来做"状态切换"。</p>
+  </details>
+
+  <h2 id="test">9. 怎么验证它真的对了</h2>
+  <ul class="checks">
+    <li><input type="checkbox" id="c1"><label for="c1">空场地跑题 1：车在 B 附近停住，串口打印 <code>PT B / STOP @ B</code>，<code>seg_mm</code> 在 950~1050 之间</label></li>
+    <li><input type="checkbox" id="c2"><label for="c2">题 1 连跑 5 次，停车点散布 &lt; 50mm（说明陀螺零偏和航向环都稳）</label></li>
+    <li><input type="checkbox" id="c3"><label for="c3">题 2：两段弧各打印一次"本段弧转了 xxx 度"，应在 175~195 度之间；<code>FR 估计值</code>和当前 FR 差 &lt; 5%</label></li>
+    <li><input type="checkbox" id="c4"><label for="c4">题 2 的 D 点：车过 D 后能贴住左弧，没有"直着冲出去"（δ 补偿对了）</label></li>
+    <li><input type="checkbox" id="c5"><label for="c5">题 3：B、D 两个点不擦边；四个角的弧转角在 185~200 度（斜线入弧的过渡就在这个范围）</label></li>
+    <li><input type="checkbox" id="c6"><label for="c6">日志里每次到点都是 <code>blind=0</code>（真的看到了线）。出现一次 blind=1，就说明 FW 或 aim 不对</label></li>
+    <li><input type="checkbox" id="c7"><label for="c7">故意把车在 A 点横着放偏 30mm 再发车，仍然能跑完（AIM 内收的意义）</label></li>
+    <li><input type="checkbox" id="c8"><label for="c8">题 4 跑 4 圈，每圈的时间差 &lt; 5%（说明每圈的航向没有累积漂移）</label></li>
+  </ul>
+
+  <h2 id="pit">10. 踩过的坑</h2>
+  <div class="table-wrap">
+  <table>
+    <tr><th>现象</th><th>原因</th><th>这段代码怎么解决的</th></tr>
+    <tr><td>题 3 在 D 点直接冲出去，弧上一帧黑线都没看到</td><td>直线终点正好停在圆上，车稍偏到圆外就从圆外擦过去</td><td><code>AddLine</code> 的 AIM 内收（对角线用全量 50mm）</td></tr>
+    <tr><td>车停在场地中间，日志说"到 B 了"</td><td>场地中线有折痕，灰度闪了 1~2 帧</td><td><code>LINE_HIT_FRAMES=4</code> + <code>LINE_ARM_FRAC=0.8</code></td></tr>
+    <tr><td>题 2 出弧后往右斜着跑，越跑越偏</td><td>车头比切线偏 δ = 16°</td><td><code>ArcExitYaw()</code> 的 asin(L/R) 补偿 + <code>SnapAtArcExit()</code> 位置回正</td></tr>
+    <tr><td>某次在空白处转了 340 度还在转</td><td>弧上丢线后一直"保持转向找线"</td><td><code>ARC_MAX_TURN_DEG=270</code> 停车 + <code>LINE_LOST_HOLD_MS=500</code></td></tr>
+    <tr><td>第一圈准，第四圈全偏</td><td>里程 2.5% 误差 × 4 圈 + 陀螺零偏累积</td><td>每段用事件到点；每段出弧用几何清零；<code>trim_lap</code> 每圈微调</td></tr>
+    <tr><td>直线段越跑越偏，D 点擦边</td><td>只有 P 的航向环有稳态误差（1.5°，1m 偏 26mm）</td><td><code>HEAD_KI</code> + 5° 门控积分</td></tr>
+    <tr><td>改了 FW 之后题 1 的停车点偏了 50mm</td><td>FW 应该是"弧端点到弧端点"的距离，不是"起点到停车点"</td><td>题 1 的 <code>seg_mm</code> 可以当 FW 用，但它包含探头提前量，要用"探头压线"那次的读数</td></tr>
+    <tr><td>弧上的里程总比 πR 少 44mm</td><td>轮轴走的是内圈 √(R²−L²)</td><td><code>g-&gt;arc_r</code> 用 Δs/Δθ 反推真实半径，不要拿 πR 当弧长去算速度</td></tr>
+    <tr><td>发车时车摆歪 5°，1m 后偏 90mm</td><td>锁航向不修正横向偏差</td><td>发车摆正 + AIM 内收 + 到点用灰度事件（不用里程）</td></tr>
+  </table>
+  </div>
+
+</div>
+</main>
+
+<!-- ==================== 代码源（由源文件按行号原样填入） ==================== -->
+<script type="text/plain" id="snip-pose">
+void Pose_Update(float dl, float dr, float dyaw)
+{
+    float ds  = 0.5f * (dl + dr);
+    float mid = s_pose.yaw + 0.5f * dyaw;      /* 中点积分, 比欧拉法准 */
+    s_pose.x    += ds * F_Cos(mid);
+    s_pose.y    += ds * F_Sin(mid);
+    s_pose.yaw  += dyaw;
+    s_pose.dist += (ds > 0) ? ds : -ds;
+}
+</script>
+
+<script type="text/plain" id="snip-math">
+float F_Wrap(float a)
+{
+    while (a >  PI_F) a -= TWO_PI;
+    while (a < -PI_F) a += TWO_PI;
+    return a;
+}
+
+float F_Sin(float x)
+{
+    float x2;
+    x = F_Wrap(x);
+    if (x >  PI_F * 0.5f) x =  PI_F - x;     /* 折到 [-pi/2, pi/2] */
+    if (x < -PI_F * 0.5f) x = -PI_F - x;
+    x2 = x * x;
+    /* 泰勒到 x^9 */
+    return x * (1.0f - x2 / 6.0f * (1.0f - x2 / 20.0f * (1.0f - x2 / 42.0f * (1.0f - x2 / 72.0f))));
+}
+
+float F_Cos(float x) { return F_Sin(x + PI_F * 0.5f); }
+
+float F_Atan2(float y, float x)
+{
+    float ax = (x < 0) ? -x : x, ay = (y < 0) ? -y : y;
+    float z, z2, a;
+    if (ax < 1e-9f && ay < 1e-9f) return 0.0f;
+    z  = (ax > ay) ? ay / ax : ax / ay;
+    z2 = z * z;
+    a  = z * (0.9998660f + z2 * (-0.3302995f + z2 * (0.1801410f +
+             z2 * (-0.0851330f + z2 * 0.0208351f))));
+    if (ay > ax) a = PI_F * 0.5f - a;
+    if (x < 0)   a = PI_F - a;
+    if (y < 0)   a = -a;
+    return a;
+}
+
+float F_Sqrt(float x)
+{
+    union { float f; uint32_t i; } u;
+    float r;
+    if (x <= 0.0f) return 0.0f;
+    u.f = x;
+    u.i = 0x1FBD1DF5UL + (u.i >> 1);            /* 初值 */
+    r = u.f;
+    r = 0.5f * (r + x / r);                     /* 牛顿迭代 3 次 */
+    r = 0.5f * (r + x / r);
+    r = 0.5f * (r + x / r);
+    return r;
+}
+</script>
+
+<script type="text/plain" id="snip-addline">
+/*----------------------------------------------------------------------------
+ * 直线段 a -> b, 终点向下一段弧的圆心 (cx, cy) 内收 aim mm.
+ *
+ * 为什么要内收: 直线到达的点 (B/C/D/A) 都是弧的端点, 弧从这里"拐走".
+ *   车稍微偏到圆外一点点, 灰度就永远碰不到线 (仿真里题3 在 D 点就这么丢的).
+ *   瞄准点往圆里收一点, 车一定是从圆内"切进"黑线, 一定能看到.
+ *   对角线(题3/4) 用 aim, 沿切线进弧(题1/2) 只收 0.4*aim (不然见线会太晚).
+ *--------------------------------------------------------------------------*/
+static uint8_t s_line_cnt = 0;
+
+static void AddLine(char a, char b, float cx, float cy, float aim)
+{
+    Seg_t *s = &s_seg[s_nseg++];
+    float dx, dy, k;
+    memset(s, 0, sizeof(*s));
+    s->type = SEG_LINE; s->from = a; s->to = b;
+    PointXY(a, &s->x0, &s->y0);
+    PointXY(b, &s->x1, &s->y1);
+    dx = cx - s->x1; dy = cy - s->y1;
+    k = F_Sqrt(dx * dx + dy * dy);
+    if (k > 1.0f) { s->x1 += aim * dx / k; s->y1 += aim * dy / k; }
+    dx = s->x1 - s->x0; dy = s->y1 - s->y0;
+    s->len = F_Sqrt(dx * dx + dy * dy);
+    s->dir = F_Atan2(dy, dx);
+    s->line_no = ++s_line_cnt;
+}
+</script>
+
+<script type="text/plain" id="snip-begin">
+void Track_Begin(uint8_t mode)
+{
+    float W = g_par.field_w, R = g_par.field_r;
+    float aim_t = 0.4f * g_par.aim;     /* 切线进弧 */
+    float aim_d = g_par.aim;            /* 对角线进弧 */
+
+    if (mode < 1 || mode > 4) mode = 2;
+    s_mode = mode;
+    s_nseg = 0;
+    s_line_cnt = 0;
+
+    /* 右弧圆心 (W, R), 左弧圆心 (0, R) */
+    if (mode == 1)
+    {
+        AddLine('A', 'B', W, R, aim_t);
+    }
+    else if (mode == 2)
+    {
+        AddLine('A', 'B', W, R, aim_t);
+        AddArc ('B', 'C', +1, PI_F);    /* 右边的弧, 右转, 出口朝左 */
+        AddLine('C', 'D', 0, R, aim_t);
+        AddArc ('D', 'A', +1, 0.0f);    /* 左边的弧, 右转, 出口朝右 */
+    }
+    else
+    {
+        AddLine('A', 'C', W, R, aim_d); /* 对角线 */
+        AddArc ('C', 'B', -1, PI_F);    /* 右边的弧, 但这次是左转 */
+        AddLine('B', 'D', 0, R, aim_d); /* 对角线 */
+        AddArc ('D', 'A', +1, 0.0f);    /* 左边的弧, 右转 */
+    }
+
+    s_laps = (mode == 4) ? (uint8_t)(g_par.laps + 0.5f) : 1;
+    if (s_laps < 1) s_laps = 1;
+    s_idx = 0; s_lap = 1; s_seg_s = 0; s_seg_d0 = 0; s_lost_ms = 0;
+    s_acquired = 0; s_done = 0;
+    s_left_line = 0; s_hit_n = 0; s_left_at = 0;
+    Gray_EdgeReset();
+
+    Pose_Reset(0.0f);                   /* 车放在 A 点, 车头朝 B */
+    s_seg_yaw0 = 0.0f;
+    s_fr_m = 0;
+}
+</script>
+
+<script type="text/plain" id="snip-line">
+    if (s->type == SEG_LINE)
+    {
+        /*------------------------------------------------------------
+         * 直线: LOS 制导. 取轨迹上"投影点前方 los mm"那个点, 车头对准它.
+         * 横向偏了会自动斜着切回来, 比单纯"锁航向"抗干扰得多.
+         *----------------------------------------------------------*/
+        float ux = (s->x1 - s->x0) / s->len, uy = (s->y1 - s->y0) / s->len;
+        float along = (s_pose.x - s->x0) * ux + (s_pose.y - s->y0) * uy;
+        float trim = ((s->line_no == 1) ? g_par.trim1 : g_par.trim2) +
+                     g_par.trim_lap * (float)(s_lap - 1);
+        float err, sensor, scale;
+
+        trim *= 0.01745329f;                    /* 度 -> rad */
+        if (g_par.guide < 0.5f)
+        {
+            /* 锁绝对航向 (参考代码做法): 目标 = 本段几何方向 + 微调, 和里程准不准无关 */
+            err = F_Wrap(s->dir + trim - s_pose.yaw);
+        }
+        else
+        {
+            /* LOS: 瞄准轨迹上投影点前方 los mm 的点, 横向偏了会斜着切回来 (要求里程准) */
+            float la = along + g_par.los;
+            float tx = s->x0 + ux * la, ty = s->y0 + uy * la;
+            err = F_Wrap(F_Atan2(ty - s_pose.y, tx - s_pose.x) + trim - s_pose.yaw);
+        }
+        sensor = along + g_par.ahead;           /* 探头沿轨迹的位置 */
+
+        g->steer   = STEER_HEADING;
+        g->yaw_ref = s_pose.yaw + err;
+        /* 末端线性减速: 离终点 APPROACH_MM 开始从 v_str 平滑降到 v_appr, 不再一步跳变 */
+        {
+            float remain = s->len - sensor;
+            float k = (remain >= APPROACH_MM) ? 1.0f : ((remain <= 0.0f) ? 0.0f : remain / APPROACH_MM);
+            g->v_ref = g_par.v_appr + (g_par.v_str - g_par.v_appr) * k;
+        }
+        /* 航向偏得多先减速, 转过来再加速 */
+        scale = 1.0f - ((err < 0) ? -err : err);
+        if (scale < 0.3f) scale = 0.3f;
+        g->v_ref *= scale;
+
+        /*------------------------------------------------------------
+         * 到点判断 (事件驱动, 不依赖 FW 量得准不准):
+         *   1. 起点可能压在弧线端点上 -> 先等灰度全白, 记"已离开起点线"
+         *   2. 离线后至少走 LINE_MIN_TRAVEL_MM, 再连续 LINE_HIT_FRAMES 帧压线 = 到点
+         *   3. 兜底: 走到 FW + STRAIGHT_OVER_MM 还没见线, 也判到点 (题1/最后一段就停车)
+         *----------------------------------------------------------*/
+        /* 离开起点线: 见过全白, 或者走够 LINE_LEAVE_MM (不再要求"不压线", 场地偏暗也能过) */
+        if (!s_left_line && (all_white || s_seg_s >= LINE_LEAVE_MM))
+        { s_left_line = 1; s_left_at = s_seg_s; }
+        /* 碰到新线: 用边沿检测, 不用固定门槛 */
+        s_hit_n = (Gray_EdgeHit() && s_left_line && sensor >= LINE_ARM_FRAC * s->len)
+                ? (uint8_t)(s_hit_n < 250 ? s_hit_n + 1 : 250) : 0;
+        (void)on_line;
+
+        if ((s_hit_n >= LINE_HIT_FRAMES && s_seg_s - s_left_at >= LINE_MIN_TRAVEL_MM) ||
+            sensor >= (last ? s->len + STRAIGHT_LAST_MM
+                            : s->len * STRAIGHT_OVER_FRAC + STRAIGHT_OVER_MM))
+        {
+            g->blind  = (s_hit_n < LINE_HIT_FRAMES);
+            g->left_line = s_left_line;
+            g->seg_mm = s_seg_s;
+            g->event = NextSeg();
+            if (last) g->done = 1;
+        }
+    }
+</script>
+
+<script type="text/plain" id="snip-arc">
+    else
+    {
+        /*------------------------------------------------------------
+         * 弧: 循线 + 曲率前馈 omega = v / R (右转为正)
+         *----------------------------------------------------------*/
+        float v = g_par.v_arc;
+        if (s_seg_s < 150.0f && g_par.v_appr < v) v = g_par.v_appr;   /* 入弧先慢 */
+
+        g->steer    = STEER_LINE;
+        g->v_ref    = v;
+        g->omega_ff = (float)s->turn * v / g_par.field_r * g_par.arc_ff;   /* 只是辅助, AFF:0 可关掉 */
+
+        {   /* 估 FR: 记录车头转过 30 度和 150 度时的里程 (只用稳定转弯的中段) */
+            float th = s_pose.yaw - s_seg_yaw0;
+            if (th < 0) th = -th;
+            if (!(s_fr_m & 1) && th >= 0.5236f) { s_fr_m |= 1; s_fr_s1 = s_seg_s; s_fr_t1 = th; }
+            if (!(s_fr_m & 2) && th >= 2.3562f)   /* 135 度: D->A 弧实测出弧时只转 145 度 */ { s_fr_m |= 2; s_fr_s2 = s_seg_s; s_fr_t2 = th; }
+        }
+
+        {   /* 转过头保护: 半圆只该转 180 度; 超过 ARC_MAX_TURN_DEG 就是在空白处绕圈 */
+            float th = s_pose.yaw - s_seg_yaw0;
+            if (th < 0) th = -th;
+            if (th > ARC_MAX_TURN_DEG * 0.01745329f) { g->fault = TRK_F_LOST; return; }
+        }
+
+        if (all_white)
+        {
+            s_lost_ms += dt * 1000.0f;
+            if (s_seg_s >= ARC_MIN_MM && s_lost_ms >= ARC_EXIT_WHITE_MS)
+            {
+                /* 估半径: 循线时轮轴走内圈, 半径 r = 里程 / 转角;
+                 * 灰度探头在轮轴前 L 处压着线, 所以线的半径 R = sqrt(r^2 + L^2) */
+                {
+                    float th = s_pose.yaw - s_seg_yaw0;
+                    if (th < 0) th = -th;
+                    g->arc_deg = th * 57.29578f;
+                    if (s_fr_m == 3 && s_fr_t2 > s_fr_t1 + 0.5f)
+                    {
+                        float r = (s_fr_s2 - s_fr_s1) / (s_fr_t2 - s_fr_t1), L = g_par.ahead;
+                        g->arc_r = F_Sqrt(r * r + L * L);
+                    }
+                }
+                SnapAtArcExit(s);               /* 线尾 = 到点 */
+                g->event = NextSeg();
+                if (last) g->done = 1;
+            }
+            else if (s_lost_ms > LINE_LOST_HOLD_MS)
+            {
+                g->fault = s_acquired ? TRK_F_LOST : TRK_F_NOARC;   /* 找不回线: 停车, 不原地转圈 */
+            }
+            else
+            {
+                g->steer = STEER_HOLD;          /* 暂时没线: 保持上一次的转向继续找 */
+            }
+        }
+        else
+        {
+            s_lost_ms = 0;
+            if (on_line) s_acquired = 1;
+        }
+    }
+</script>
+
+<script type="text/plain" id="snip-exit">
+/*----------------------------------------------------------------------------
+ * 弧出口校正: 用已知几何把里程计/陀螺的累计误差清掉
+ *
+ *   循线时是"探头"压在半径 R 的线上, 轮轴在它后面 L(=ahead) mm, 走的是内圈.
+ *   所以探头离开线尾那一刻, 车头并不沿线尾切线, 而是差了 delta = asin(L/R)
+ *   (L=100, R=400 时约 14.5°, 仿真实测 12°). 期望航向 = 切线 - turn*delta.
+ *
+ *   - 没有 MPU6050: 直接采用期望航向 (编码器航向漂得快)
+ *   - 有 MPU6050  : 按 YSN 系数往期望航向拉一点, 抑制陀螺零偏的累计
+ *   位置: 探头在线尾端点, 轮轴 = 端点 - L * (车头方向)
+ *--------------------------------------------------------------------------*/
+static float ArcExitYaw(const Seg_t *s)
+{
+    float L = g_par.ahead, R = g_par.field_r;
+    float delta = (L < R) ? F_Atan2(L, F_Sqrt(R * R - L * L)) : 0.0f;
+    return s->exit_yaw - (float)s->turn * delta;
+}
+
+static void SnapAtArcExit(const Seg_t *s)
+{
+    float L = g_par.ahead;
+    float want = ArcExitYaw(s);
+    float ey = s_pose.yaw + F_Wrap(want - s_pose.yaw);         /* 展开到当前 yaw 附近 */
+    float k = Imu_Ok() ? g_par.yaw_snap : 1.0f;
+
+    s_pose.yaw += k * (ey - s_pose.yaw);
+    s_pose.x = s->x1 - L * F_Cos(s_pose.yaw);
+    s_pose.y = s->y1 - L * F_Sin(s_pose.yaw);
+}
+</script>
+
+<script type="text/plain" id="snip-next">
+/* 本段结束 -> 切下一段; 返回到达的点 */
+static char NextSeg(void)
+{
+    char reached = s_seg[s_idx].to;
+
+    s_seg_s = 0; s_lost_ms = 0; s_acquired = 0;
+    s_left_line = 0; s_hit_n = 0; s_left_at = 0;
+    s_seg_yaw0 = s_pose.yaw;
+    s_fr_m = 0;
+    Gray_EdgeReset();
+    s_seg_d0 = s_pose.dist;
+    s_idx++;
+    if (s_idx >= s_nseg)
+    {
+        if (s_lap >= s_laps) { s_done = 1; s_idx = s_nseg - 1; }
+        else { s_idx = 0; s_lap++; }
+    }
+    return reached;
+}
+</script>
+
+<script type="text/plain" id="snip-ex2">
+/* 直线分支: 前视距离随速度变 —— v 越快, 看的地方越远 */
+else
+{
+    /* 前视 = 0.4 秒的行程; 用本段目标速度, 不用瞬时速度(瞬时速度会抖) */
+    float los = g_par.v_str * 0.4f;
+    float la  = along + los;
+    float tx  = s->x0 + ux * la, ty = s->y0 + uy * la;
+    err = F_Wrap(F_Atan2(ty - s_pose.y, tx - s_pose.x) + trim - s_pose.yaw);
+}
+</script>
+
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  "use strict";
+  var $ = Site.$, $$ = Site.$$;
+
+  /* ============ 赛道常量（和 board.h 默认值一致） ============ */
+  var W = 1000, R = 360, L = 100, AIM = 50;
+  var VSTR = 400, VARC = 300, VAPPR = 220, LOS = 150;
+  var KH = 4.0, OMAX = 3.0, KARC = 0.02, KAD = 0.01;
+  var RIN = Math.sqrt(R * R - L * L);
+
+  function wrap(a){ while (a > Math.PI) a -= 2*Math.PI; while (a < -Math.PI) a += 2*Math.PI; return a; }
+
+  /* ============ 路线生成：逐行对应 PointXY / AddLine / AddArc ============ */
+  function pointXY(p){
+    if (p === 'A') return [0, 0];
+    if (p === 'B') return [W, 0];
+    if (p === 'C') return [W, 2*R];
+    return [0, 2*R];
+  }
+  function addLine(out, a, b, cx, cy, aim){
+    var p = pointXY(a), q = pointXY(b);
+    var s = { type:0, from:a, to:b, x0:p[0], y0:p[1], x1:q[0], y1:q[1] };
+    var dx = cx - s.x1, dy = cy - s.y1, k = Math.sqrt(dx*dx + dy*dy);
+    if (k > 1){ s.x1 += aim*dx/k; s.y1 += aim*dy/k; }
+    dx = s.x1 - s.x0; dy = s.y1 - s.y0;
+    s.len = Math.sqrt(dx*dx + dy*dy);
+    s.dir = Math.atan2(dy, dx);
+    out.push(s);
+  }
+  function addArc(out, a, b, turn, exitYaw){
+    var p = pointXY(a), q = pointXY(b);
+    var c = (a === 'B' || a === 'C') ? [W, R] : [0, R];
+    out.push({ type:1, from:a, to:b, x0:p[0], y0:p[1], x1:q[0], y1:q[1],
+               len:Math.PI*R, turn:turn, exit_yaw:exitYaw, c:c });
+  }
+  function buildRoute(mode){
+    var out = [], aimT = 0.4*AIM, aimD = AIM;
+    if (mode === 1){ addLine(out, 'A', 'B', W, R, aimT); }
+    else if (mode === 2){
+      addLine(out, 'A', 'B', W, R, aimT);
+      addArc(out, 'B', 'C', +1, Math.PI);
+      addLine(out, 'C', 'D', 0, R, aimT);
+      addArc(out, 'D', 'A', +1, 0);
+    } else {
+      addLine(out, 'A', 'C', W, R, aimD);
+      addArc(out, 'C', 'B', -1, Math.PI);
+      addLine(out, 'B', 'D', 0, R, aimD);
+      addArc(out, 'D', 'A', +1, 0);
+    }
+    return out;
+  }
+
+  /* ============ 画布：世界坐标 -> 屏幕（等比，不变形） ============ */
+  var WX0 = -470, WY0 = -160, WX1 = 1480, WY1 = 880;
+
+  function view(cv, H){
+    var dpr = window.devicePixelRatio || 1;
+    var w = cv.clientWidth || 900;
+    cv.width = Math.round(w*dpr); cv.height = Math.round(H*dpr);
+    cv.style.height = H + 'px';
+    var ctx = cv.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, H);
+    var k = Math.min(w/(WX1-WX0), H/(WY1-WY0));
+    var ox = (w - (WX1-WX0)*k)/2 - WX0*k;
+    var oy = (H - (WY1-WY0)*k)/2 - WY0*k;
+    return {
+      ctx: ctx, k: k, w: w, h: H,
+      X: function(x){ return ox + x*k; },
+      Y: function(y){ return oy + y*k; }
+    };
+  }
+
+  function drawGround(V, segs, dims){
+    var c = V.ctx, k = V.k, i;
+    /* 场地边界 + 两条没有线的直边 */
+    c.save();
+    c.strokeStyle = '#26334a'; c.lineWidth = 1.4; c.setLineDash([7,6]);
+    c.beginPath(); c.moveTo(V.X(0), V.Y(0)); c.lineTo(V.X(W), V.Y(0)); c.stroke();
+    c.beginPath(); c.moveTo(V.X(W), V.Y(2*R)); c.lineTo(V.X(0), V.Y(2*R)); c.stroke();
+    c.restore();
+    /* 两段真的画了黑线的半圆弧 */
+    c.save();
+    c.strokeStyle = '#38bdf8'; c.lineWidth = Math.max(5, 8*k); c.lineCap = 'butt';
+    c.beginPath(); c.arc(V.X(W), V.Y(R), R*k, -Math.PI/2, Math.PI/2); c.stroke();
+    c.beginPath(); c.arc(V.X(0), V.Y(R), R*k, Math.PI/2, Math.PI*1.5); c.stroke();
+    c.restore();
+    /* 圆心 + 半径虚线 */
+    c.save();
+    c.strokeStyle = 'rgba(56,189,248,.28)'; c.lineWidth = 1; c.setLineDash([4,5]);
+    c.beginPath(); c.moveTo(V.X(W), V.Y(R)); c.lineTo(V.X(W+R), V.Y(R)); c.stroke();
+    c.beginPath(); c.moveTo(V.X(0), V.Y(R)); c.lineTo(V.X(-R), V.Y(R)); c.stroke();
+    c.restore();
+    c.fillStyle = '#4b6a8a';
+    [[W,R],[0,R]].forEach(function(p){
+      c.beginPath(); c.arc(V.X(p[0]), V.Y(p[1]), 2.5, 0, 6.2832); c.fill();
+    });
+    /* 路线 */
+    if (segs){
+      c.save();
+      c.strokeStyle = '#818cf8'; c.lineWidth = 2; c.lineCap = 'round';
+      for (i = 0; i < segs.length; i++){
+        var s = segs[i];
+        if (s.type === 0){
+          c.beginPath(); c.moveTo(V.X(s.x0), V.Y(s.y0)); c.lineTo(V.X(s.x1), V.Y(s.y1)); c.stroke();
+        } else {
+          var a0 = Math.atan2(s.y0 - s.c[1], s.x0 - s.c[0]);
+          var a1 = Math.atan2(s.y1 - s.c[1], s.x1 - s.c[0]);
+          c.beginPath(); c.arc(V.X(s.c[0]), V.Y(s.c[1]), R*k, a0, a1, s.turn < 0); c.stroke();
+        }
+      }
+      c.restore();
+      /* 内收后的端点（小黑点）—— 看着它们离 ABC D 有多远 */
+      c.fillStyle = '#f472b6';
+      for (i = 0; i < segs.length; i++){
+        if (segs[i].type === 0){
+          c.beginPath(); c.arc(V.X(segs[i].x1), V.Y(segs[i].y1), 2.6, 0, 6.2832); c.fill();
+        }
+      }
+    }
+    /* 四个点 */
+    c.font = '600 12px Consolas, monospace';
+    c.fillStyle = '#dbe7f5';
+    c.textAlign = 'center'; c.textBaseline = 'middle';
+    var lab = [['A',0,0,-2,-1],['B',W,0,1,-1],['C',W,2*R,1,1],['D',0,2*R,-1,1]];
+    lab.forEach(function(t){
+      var ox = t[3]*20, oy = t[4]*18;
+      c.fillText(t[0], V.X(t[1])+ox, V.Y(t[2])+oy);
+    });
+    /* 尺寸标注 */
+    if (dims){
+      c.save();
+      c.strokeStyle = '#3a4a63'; c.lineWidth = 1; c.setLineDash([]);
+      var yd = -110;
+      c.beginPath(); c.moveTo(V.X(0), V.Y(yd)); c.lineTo(V.X(W), V.Y(yd)); c.stroke();
+      c.beginPath(); c.moveTo(V.X(0), V.Y(yd-6)); c.lineTo(V.X(0), V.Y(yd+6)); c.stroke();
+      c.beginPath(); c.moveTo(V.X(W), V.Y(yd-6)); c.lineTo(V.X(W), V.Y(yd+6)); c.stroke();
+      c.fillStyle = '#6c7f9a'; c.font = '11px Consolas, monospace'; c.textAlign = 'center';
+      c.fillText('W = ' + W, V.X(W/2), V.Y(yd-14));
+      var xd = W + R + 90;
+      c.beginPath(); c.moveTo(V.X(xd), V.Y(0)); c.lineTo(V.X(xd), V.Y(2*R)); c.stroke();
+      c.beginPath(); c.moveTo(V.X(xd-6), V.Y(0)); c.lineTo(V.X(xd+6), V.Y(0)); c.stroke();
+      c.beginPath(); c.moveTo(V.X(xd-6), V.Y(2*R)); c.lineTo(V.X(xd+6), V.Y(2*R)); c.stroke();
+      c.save(); c.translate(V.X(xd+14), V.Y(R)); c.rotate(-Math.PI/2);
+      c.fillText('2R = ' + (2*R), 0, 0); c.restore();
+      c.fillStyle = '#4b6a8a';
+      c.fillText('R', V.X(W + R/2), V.Y(R) - 8);
+      c.restore();
+    }
+  }
+
+  /* ============ 题 1/2/3 的静态几何图 ============ */
+  var geoCv = $('#geoCv'), geoMode = 2;
+
+  function drawGeo(){
+    var V = view(geoCv, 440);
+    var segs = buildRoute(geoMode);
+    drawGround(V, segs, true);
+    var c = V.ctx;
+    /* 段号 + 长度 */
+    c.font = '11px Consolas, monospace'; c.fillStyle = '#9fb0c8';
+    c.textAlign = 'center';
+    for (var i = 0; i < segs.length; i++){
+      var s = segs[i];
+      var mx, my;
+      if (s.type === 0){ mx = (s.x0+s.x1)/2; my = (s.y0+s.y1)/2; }
+      else {
+        var a0 = Math.atan2(s.y0 - s.c[1], s.x0 - s.c[0]);
+        var a1 = Math.atan2(s.y1 - s.c[1], s.x1 - s.c[0]);
+        var am = (s.turn > 0) ? (a0 + Math.PI/2) : (a0 - Math.PI/2);
+        if (s.turn > 0 && a0 > a1) am = (a0 + a1 + (a0 > a1 ? Math.PI : 0))/2;
+        var r2 = R + 46;
+        mx = s.c[0] + r2*Math.cos(am); my = s.c[1] + r2*Math.sin(am);
+      }
+      c.fillText((i+1), V.X(mx), V.Y(my));
+      c.fillText(Math.round(s.type === 0 ? s.len : Math.PI*R) + 'mm',
+                 V.X(mx), V.Y(my) + 14);
+    }
+    /* 题 3 补一个对角线角度标注 */
+    if (geoMode === 3){
+      c.fillStyle = '#c792ea';
+      c.fillText('对角 1204mm / 33.8°', V.X(500), V.Y(250));
+    }
+    var txt;
+    if (geoMode === 1){
+      txt = '<span class="k">题 1</span>  1 段   A→B 直线 1000.2mm（内收 20mm，方向 1.146°）\n' +
+            '<span class="k">到点</span>  探头碰到 B 点上那段弧的端点 = 看到黑线\n' +
+            '<span class="k">总长</span>  1000mm    <span class="k">停在哪</span> 轮轴停在 B 后 100mm（探头在 B）';
+    } else if (geoMode === 2){
+      txt = '<span class="k">题 2</span>  4 段   直 1000.2 → 弧 1131 → 直 1000.2 → 弧 1131\n' +
+            '<span class="k">弧</span>  B→C 右转 180°，出弧朝左（π）；D→A 右转 180°，出弧朝右（0）\n' +
+            '<span class="k">总长</span>  4262mm（探头路径）    <span class="k">轮轴实际</span>  2×1000 + 2×1086.5 = 4205mm\n' +
+            '<span class="k">进弧角</span>  1.15°（几乎切线），所以只收 0.4×aim = 20mm';
+    } else {
+      txt = '<span class="k">题 3</span>  4 段   对角 1203.7 → 弧 1131 → 对角 1203.7 → 弧 1131\n' +
+            '<span class="k">方向</span>  A→C 33.82°  C→B 左转 180°  B→D 146.18°  D→A 右转 180°\n' +
+            '<span class="k">总长</span>  4669mm    <span class="k">题 4</span>  4 圈 = 18677mm\n' +
+            '<span class="k">对角</span>  不收是 1232.23mm / 35.75°；收 50mm 后 1203.70mm / 33.82°\n' +
+            '<span class="k">注意</span>  四个角都是约 34° 的折角，弧实际要转 190~195°';
+    }
+    $('#geoOut').innerHTML = txt;
+  }
+  $('#geoBtns').addEventListener('click', function(e){
+    var b = e.target.closest('button'); if (!b) return;
+    geoMode = +b.getAttribute('data-mode');
+    $$('button', this).forEach(function(x){ x.classList.toggle('primary', x === b); });
+    drawGeo();
+  });
+
+  /* ============ 直线制导对比：锁航向 vs LOS ============ */
+  function simStraight(guide, off, los, kd){
+    var dt = 0.002, v = VSTR, x = 0, y = off, yaw = 0, prev = 0;
+    var pts = [[0, off]], s = 0, guard = 0;
+    while (s < 900 && guard++ < 200000){
+      var err;
+      if (guide === 0){ err = wrap(0 - yaw); }
+      else { err = wrap(Math.atan2(0 - y, los) - yaw); }
+      var de = (err - prev)/dt; prev = err;
+      var om = KH*err + kd*de;
+      if (om > OMAX) om = OMAX; if (om < -OMAX) om = -OMAX;
+      var mid = yaw + 0.5*om*dt;
+      x += v*dt*Math.cos(mid); y += v*dt*Math.sin(mid); yaw += om*dt; s += v*dt;
+      pts.push([s, y]);
+    }
+    return pts;
+  }
+
+  function drawLos(){
+    var off = +$('#lOff').value, los = +$('#lLos').value, kd = +$('#lKd').value;
+    var a = simStraight(0, off, los, kd);
+    var b = simStraight(1, off, los, kd);
+    var lastB = b[b.length-1][1], first2 = -1, peak = 0;
+    for (var i = 0; i < b.length; i++){
+      if (first2 < 0 && Math.abs(b[i][1]) < 2) first2 = b[i][0];
+      if (first2 >= 0 && Math.abs(b[i][1]) > peak) peak = Math.abs(b[i][1]);
+    }
+    var wn = Math.sqrt(KH*VSTR/los);
+    var zeta = KH/(2*wn);
+    Site.Plot('losCv', {
+      xmin:0, xmax:900, ymin:-60, ymax:60,
+      xlabel:'已走 mm', ylabel:'横向偏差 mm',
+      hlines:[{y:0, color:'#334155', dash:[4,4]}],
+      series:[
+        {pts:a, color:'#fbbf24', width:2.2},
+        {pts:b, color:'#38bdf8', width:2.2}
+      ]
+    });
+    $('#losOut').innerHTML =
+      '<span class="k">黄线 锁航向</span> 偏差一直是 ' + off + ' mm，从头到尾不修正（方向却没歪）\n' +
+      '<span class="k">蓝线 LOS</span> 前视 ' + los + ' mm，Kd ' + kd.toFixed(2) +
+      '   偏差首次回到 2mm 以内：' + (first2 < 0 ? '900mm 内没做到' : Math.round(first2) + ' mm 处') + '\n' +
+      '<span class="k">过冲</span> 之后最大反向摆幅 ' + peak.toFixed(1) + ' mm，900mm 后剩 ' + Math.abs(lastB).toFixed(1) + ' mm\n' +
+      '<span class="k">阻尼比</span> ζ = Kp/(2ωn) = ½√(Kp·los/v) ≈ ' + zeta.toFixed(2) +
+      '，ωn = √(v·Kp/los) = ' + wn.toFixed(2) + ' rad/s\n' +
+      '<span class="k">怎么读这组数</span> ' +
+      (zeta < 0.35 ? '前视太短：欠阻尼，会明显冲过头' :
+       (zeta < 0.9 ? '轻微过冲约 ' + (Math.exp(-Math.PI*zeta/Math.sqrt(1-zeta*zeta))*100).toFixed(0) + '%：这是工程上常用的区间' : '过阻尼：稳但慢')) +
+      '。注意 Kd 在 LOS 里<b>不是</b>加阻尼：方位角误差里已经含 −yaw，P 项本身就带阻尼，Kd 拉大会变慢。';
+  }
+
+  /* ============ 赛道动画 ============ */
+  var animCv = $('#animCv');
+  var A = {
+    mode: 2, guide: 0, segs: [], idx: 0,
+    x: 0, y: 0, yaw: 0, dist: 0, segS: 0,
+    dev: 0, done: false, playing: false, speed: 1,
+    acc: 0, last: 0, trail: [],
+    th0: 0, thPrev: 0, sweep: 0, sweepT: 0, devPrev: 0, hasDev: false
+  };
+
+  function enterSeg(){
+    var s = A.segs[A.idx];
+    A.segS = 0; A.dev = 0; A.hasDev = false;
+    if (s && s.type === 1){
+      var c = s.c;
+      var px = A.x + L*Math.cos(A.yaw), py = A.y + L*Math.sin(A.yaw);
+      A.th0 = Math.atan2(py - c[1], px - c[0]);
+      A.thPrev = A.th0;
+      var ta = Math.atan2(s.y1 - c[1], s.x1 - c[0]);
+      A.sweepT = ((ta - A.th0)*s.turn) % (2*Math.PI);
+      if (A.sweepT < 0) A.sweepT += 2*Math.PI;
+      if (A.sweepT < 0.1) A.sweepT = 2*Math.PI;
+      A.sweep = 0;
+    }
+  }
+
+  function resetAnim(){
+    A.segs = buildRoute(A.mode);
+    A.idx = 0; A.x = 0; A.y = 0; A.yaw = 0; A.dist = 0; A.segS = 0;
+    A.dev = 0; A.done = false; A.acc = 0; A.trail = [];
+    A.playing = false;
+    $('#aPlay').textContent = '播放';
+    enterSeg();
+    drawAnim();
+  }
+
+  function simStep(dt){
+    if (A.done) return false;
+    var s = A.segs[A.idx];
+    if (!s){ A.done = true; return true; }
+    var v = (s.type === 0) ? VSTR : VARC, om = 0, advance = false;
+    if (s.type === 0){
+      var ux = (s.x1 - s.x0)/s.len, uy = (s.y1 - s.y0)/s.len;
+      var along = (A.x - s.x0)*ux + (A.y - s.y0)*uy;
+      var err;
+      if (A.guide === 0){ err = wrap(s.dir - A.yaw); }
+      else {
+        var la = along + LOS;
+        var tx = s.x0 + ux*la, ty = s.y0 + uy*la;
+        err = wrap(Math.atan2(ty - A.y, tx - A.x) - A.yaw);
+      }
+      om = KH*err;
+      var remain = s.len - (along + L);
+      if (remain < 300) v = VAPPR + (VSTR - VAPPR)*Math.max(0, remain/300);
+      advance = (along + L) >= s.len;
+    } else {
+      var c = s.c;
+      var px = A.x + L*Math.cos(A.yaw), py = A.y + L*Math.sin(A.yaw);
+      var d = Math.sqrt((px-c[0])*(px-c[0]) + (py-c[1])*(py-c[1])) - R;
+      A.dev = d;
+      var dr = A.hasDev ? (d - A.devPrev)/dt : 0;
+      A.devPrev = d; A.hasDev = true;
+      om = s.turn*(v/RIN) + s.turn*(KARC*d + KAD*dr);
+      var thP = Math.atan2(py - c[1], px - c[0]);
+      A.sweep += wrap((thP - A.thPrev)*s.turn);
+      A.thPrev = thP;
+      advance = A.sweep >= A.sweepT - 0.02;
+    }
+    if (om > OMAX) om = OMAX; if (om < -OMAX) om = -OMAX;
+    var mid = A.yaw + 0.5*om*dt;
+    A.x += v*dt*Math.cos(mid);
+    A.y += v*dt*Math.sin(mid);
+    A.yaw += om*dt;
+    A.dist += v*dt; A.segS += v*dt;
+    A.trail.push([A.x, A.y]);
+    if (A.trail.length > 2600) A.trail.shift();
+    if (advance){
+      A.idx++;
+      if (A.idx >= A.segs.length){ A.idx = A.segs.length - 1; A.done = true; A.playing = false; }
+      else enterSeg();
+      return true;
+    }
+    return false;
+  }
+
+  function roundRect(c, x, y, w, h, r){
+    c.beginPath();
+    c.moveTo(x+r, y);
+    c.lineTo(x+w-r, y); c.quadraticCurveTo(x+w, y, x+w, y+r);
+    c.lineTo(x+w, y+h-r); c.quadraticCurveTo(x+w, y+h, x+w-r, y+h);
+    c.lineTo(x+r, y+h); c.quadraticCurveTo(x, y+h, x, y+h-r);
+    c.lineTo(x, y+r); c.quadraticCurveTo(x, y, x+r, y);
+    c.closePath();
+  }
+
+  function drawCar(V, x, y, yaw, onArc){
+    var c = V.ctx, k = V.k;
+    c.save();
+    c.translate(V.X(x), V.Y(y)); c.rotate(yaw);
+    c.fillStyle = '#16233a'; c.strokeStyle = '#9fe0ff'; c.lineWidth = 1.6;
+    roundRect(c, -45*k, -50*k, 90*k, 140*k, 9*k);
+    c.fill(); c.stroke();
+    c.fillStyle = '#2b3a52';
+    c.fillRect(-53*k, -16*k, 11*k, 32*k);
+    c.fillRect(42*k, -16*k, 11*k, 32*k);
+    c.strokeStyle = 'rgba(56,189,248,.85)'; c.lineWidth = 1.4;
+    c.beginPath(); c.moveTo(0, 10*k); c.lineTo(0, 88*k); c.stroke();
+    c.restore();
+    /* 探头 */
+    var px = x + L*Math.cos(yaw), py = y + L*Math.sin(yaw);
+    c.fillStyle = '#fbbf24';
+    c.beginPath(); c.arc(V.X(px), V.Y(py), 3.4, 0, 6.2832); c.fill();
+    /* 标签 */
+    c.font = '11px Consolas, monospace'; c.textAlign = 'left';
+    c.fillStyle = onArc ? '#fbbf24' : '#7dd3fc';
+    c.fillText(onArc ? '循线' : '盲走', V.X(x) + 12, V.Y(y) - 30);
+    return [px, py];
+  }
+
+  function drawAnim(){
+    var V = view(animCv, 440);
+    drawGround(V, A.segs, false);
+    var c = V.ctx;
+    /* 走过的轨迹 */
+    if (A.trail.length > 1){
+      c.save(); c.strokeStyle = 'rgba(52,211,153,.55)'; c.lineWidth = 1.6; c.beginPath();
+      for (var i = 0; i < A.trail.length; i++){
+        var t = A.trail[i];
+        if (i === 0) c.moveTo(V.X(t[0]), V.Y(t[1])); else c.lineTo(V.X(t[0]), V.Y(t[1]));
+      }
+      c.stroke(); c.restore();
+    }
+    var s = A.segs[A.idx];
+    var onArc = s && s.type === 1;
+    var pr = drawCar(V, A.x, A.y, A.yaw, onArc);
+    /* 弧上：探头偏差画成一条红线 */
+    if (onArc){
+      var cc = s.c;
+      var dx = cc[0] - pr[0], dy = cc[1] - pr[1];
+      var dd = Math.sqrt(dx*dx + dy*dy);
+      if (dd > 1){
+        var ex = cc[0] - R*dx/dd, ey = cc[1] - R*dy/dd;
+        c.save();
+        c.strokeStyle = '#fb7185'; c.lineWidth = 2.4;
+        c.beginPath(); c.moveTo(V.X(pr[0]), V.Y(pr[1])); c.lineTo(V.X(ex), V.Y(ey)); c.stroke();
+        c.fillStyle = '#fb7185'; c.font = '11px Consolas, monospace'; c.textAlign = 'left';
+        c.fillText((A.dev > 0 ? '+' : '') + A.dev.toFixed(1) + 'mm',
+                   V.X((pr[0]+ex)/2) + 8, V.Y((pr[1]+ey)/2) - 6);
+        c.restore();
+      }
+    }
+    /* 终点提示 */
+    if (A.done){
+      c.fillStyle = '#34d399'; c.font = '600 13px Consolas, monospace'; c.textAlign = 'center';
+      c.fillText('FINISH', V.X(A.x), V.Y(A.y) - 44);
+    }
+    updateHud(onArc);
+  }
+
+  function updateHud(onArc){
+    var s = A.segs[A.idx];
+    var deg = A.yaw*180/Math.PI;
+    deg = ((deg % 360) + 540) % 360 - 180;
+    var t = (s.type === 0) ? 'SEG_LINE' : 'SEG_ARC';
+    var line = '  <span class="k">当前段</span> ' + (A.idx+1) + '/' + A.segs.length + '  ' + t +
+               '  ' + s.from + '→' + s.to +
+               (s.type === 1 ? ('  turn=' + (s.turn > 0 ? '+1 右' : '−1 左')) : '') + '\n' +
+               '  <span class="k">已走 mm</span> ' + A.segS.toFixed(0) +
+               '    <span class="k">本段总长</span> ' + s.len.toFixed(0) +
+               '    <span class="k">总里程</span> ' + A.dist.toFixed(0) + '\n' +
+               '  <span class="k">航向</span> ' + deg.toFixed(1) + '°' +
+               '    <span class="k">下一个点</span> ' + s.to +
+               '    <span class="k">制导</span> ' + (s.type === 0 ? (A.guide ? 'LOS ' + LOS + 'mm' : '锁航向 ' + (s.dir*180/Math.PI).toFixed(1) + '°') : '循线 + 前馈') + '\n' +
+               '  <span class="k">探头偏差</span> ' + (onArc ? ((A.dev > 0 ? '+' : '') + A.dev.toFixed(1) + ' mm（正 = 在圆外）') : '—（直线上没有线，也没有偏差可测）');
+    $('#hud').innerHTML = line;
+    $('#aTag').textContent = '题 ' + A.mode + (A.done ? ' · 完成' : '');
+  }
+
+  function loop(t){
+    if (!A.playing) return;
+    if (!A.last) A.last = t;
+    var dt = Math.min(0.05, (t - A.last)/1000);
+    A.last = t;
+    A.acc += dt*A.speed;
+    var n = 0;
+    while (A.acc >= 0.01 && n < 40){ simStep(0.01); A.acc -= 0.01; n++; }
+    drawAnim();
+    if (A.playing) requestAnimationFrame(loop);
+  }
+
+  $('#aPlay').addEventListener('click', function(){
+    if (A.done) resetAnim();
+    A.playing = !A.playing;
+    this.textContent = A.playing ? '暂停' : '继续';
+    if (A.playing){ A.last = 0; requestAnimationFrame(loop); }
+  });
+  $('#aStep').addEventListener('click', function(){
+    if (A.done) return;
+    A.playing = false; $('#aPlay').textContent = '播放';
+    var start = A.idx, n = 0;
+    while (A.idx === start && !A.done && n++ < 6000) simStep(0.01);
+    drawAnim();
+  });
+  $('#aReset').addEventListener('click', resetAnim);
+  $('#aModeBtns').addEventListener('click', function(e){
+    var b = e.target.closest('button'); if (!b) return;
+    A.mode = +b.getAttribute('data-mode');
+    $$('button', this).forEach(function(x){ x.classList.toggle('primary', x === b); });
+    resetAnim();
+  });
+  $('#aGuideBtns').addEventListener('click', function(e){
+    var b = e.target.closest('button'); if (!b) return;
+    A.guide = +b.getAttribute('data-guide');
+    $$('button', this).forEach(function(x){ x.classList.toggle('primary', x === b); });
+    resetAnim();
+  });
+
+  /* ============ 启动 ============ */
+  Site.on('lOff', drawLos);
+  Site.on('lLos', drawLos);
+  Site.on('lKd', drawLos);
+  Site.on('aSpeed', function(v){ A.speed = v; });
+
+  drawGeo();
+  drawLos();
+  resetAnim();
+
+  var rz;
+  window.addEventListener('resize', function(){
+    clearTimeout(rz);
+    rz = setTimeout(function(){ drawGeo(); drawLos(); drawAnim(); }, 120);
+  });
+})();
+</script>
+</body>
+</html>

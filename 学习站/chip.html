@@ -1,0 +1,884 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>芯片手册导读 · 循迹小车拆解</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="chip">
+<div id="sidebar"></div>
+<button id="mobileBtn">☰</button>
+<div id="toc"></div>
+
+<main id="main">
+<div class="wrap">
+
+  <div class="topbar">
+    <div class="crumb">第一步 / 04 · <b>全局</b></div>
+    <div class="spacer"></div>
+    <span class="pill">ch32v20x.h</span><span class="pill gray">寄存器</span><span class="pill gray">RISC-V</span>
+  </div>
+
+  <h1>芯片手册导读</h1>
+  <p class="muted">这一页不要求你背手册。它要解决的是：<b>想干一件事的时候，知道翻哪一章、看哪个寄存器、库函数替你写了哪几位</b>。</p>
+
+  <div class="card">
+    <h2 id="need" style="margin-top:0">1. 它到底要解决什么</h2>
+    <p>外设库（那些 <code>GPIO_Init</code> / <code>TIM_TimeBaseInit</code>）把寄存器操作包成了函数。好处是快，
+      坏处是<b>出问题时你不知道它到底改了哪一位</b>。这一页的目标是让库函数在你面前变成透明的：
+      调一次函数，你能说出它写了哪几个寄存器、每一位是什么。</p>
+
+    <div class="table-wrap">
+    <table>
+      <tr><th>约束</th><th>为什么</th><th>对策</th></tr>
+      <tr><td>参考手册几百页，不可能通读</td><td>通读一遍记不住，而且 90% 的内容这个项目用不到</td><td>按"我想干什么"建索引，只查用到的那几节</td></tr>
+      <tr><td>网上的教程大多是 STM32 的</td><td>名字看着像，实际对不上：STM32 叫 <code>CCMR1</code>，这颗芯片的头文件里叫 <code>CHCTLR1</code></td><td>只信 <code>Peripheral/inc/ch32v20x.h</code> 的结构体定义</td></tr>
+      <tr><td>一个引脚有 3~4 种身份</td><td>PA5 同时是 GPIO / ADC1_IN5 / SPI1_SCK，选错就没有数据</td><td>查引脚复用表 + <code>CFGLR</code> 的 4 位编码</td></tr>
+      <tr><td>外设不开时钟就完全没反应</td><td>不写 <code>RCC_APBxPeriphClockCmd</code> 的话，寄存器写了也读回 0</td><td>每个 <code>*_Init()</code> 第一句都是开时钟</td></tr>
+      <tr><td>位操作要原子</td><td>读-改-写 <code>OUTDR</code> 时被中断打断，改动会丢</td><td>用 <code>BSHR</code>/<code>BCR</code> 一次写完成</td></tr>
+    </table>
+    </div>
+  </div>
+
+  <h2 id="what">2. 原理与结构：这颗芯片是什么</h2>
+  <p><b>CH32V203C8T6</b>，南京沁恒的 RISC-V 通用 MCU。本项目用的是 nanoCH32V203 核心板。</p>
+
+  <div class="table-wrap">
+  <table>
+    <tr><th>项目</th><th>参数</th><th>对本工程意味着什么</th></tr>
+    <tr><td>内核</td><td>青稞 QingKe V4B，RV32IMAC</td><td>32 位、硬件乘除法、支持压缩指令（代码更小）、支持原子指令</td></tr>
+    <tr><td>主频</td><td>本工程 96MHz（<code>system_ch32v20x.c</code> 里 48/56/72/96/120/144MHz 都是可选项，改一个宏切换）</td><td>一条指令约 10ns；1ms 里有 96000 个时钟周期</td></tr>
+    <tr><td>Flash</td><td>64KB</td><td>程序 + 常量；最后 4KB 被参数区占用（<code>0x0800F000</code>）</td></tr>
+    <tr><td>SRAM</td><td>20KB</td><td>全局变量 + 栈；栈预留 2KB 在最高地址</td></tr>
+    <tr><td>封装</td><td>LQFP48</td><td>本工程用到 27 个 IO，其余是电源/晶振/烧录脚</td></tr>
+    <tr><td>本工程实际占用</td><td>Flash <b>44020 B ≈ 43.0KB</b>（67%）；RAM <b>2840 B</b>（.data 96 + .bss 2744，另加 2KB 栈）</td><td>还有一半 Flash 空着，可以放心加功能；RAM 用了不到 3KB，余量很大</td></tr>
+  </table>
+  </div>
+  <p class="small muted">占用数字来自 <code>obj/24循迹小车.map</code>：<code>.text</code> 段 0xaa94 字节、<code>.data</code> 0x60 字节、
+    <code>.bss</code> 0xab8 字节，链接脚本里 Flash 64K / RAM 20K。</p>
+
+  <h3 id="sec1">2.1 RISC-V 最小必要知识</h3>
+  <p>不需要会写汇编，但下面这 6 个概念看懂了，启动文件和中断那部分就不会觉得是天书。</p>
+
+  <div class="table-wrap">
+  <table>
+    <tr><th>概念</th><th>是什么</th><th>在本工程里的痕迹</th></tr>
+    <tr><td>通用寄存器</td><td>32 个 32 位寄存器。<code>x0</code> 恒为 0；<code>ra</code> 存返回地址；<code>sp</code> 栈顶；<code>gp</code> 全局指针；<code>a0–a7</code> 传参；<code>t/s</code> 临时与保存</td><td>启动代码里 <code>la sp, _eusrstack</code> 和 <code>la gp, __global_pointer$</code></td></tr>
+    <tr><td>CSR（控制状态寄存器）</td><td>不和内存统一编址，要用 <code>csrrw</code>/<code>csrw</code> 专门指令访问。<code>mstatus</code>（全局中断使能等）、<code>mtvec</code>（中断入口）、<code>mepc</code>（返回地址）、<code>mcause</code>（原因）</td><td><code>csrw mstatus, 0x88</code>、<code>csrw mtvec, _vector_base|3</code>、<code>csrw mepc, main</code></td></tr>
+    <tr><td>机器模式（M 模式）</td><td>最高特权级。裸机程序全程在 M 模式跑，没有用户态切换</td><td><code>mstatus = 0x88</code>：bit3 置 MIE（开全局中断），bit7 置 MPIE（<code>mret</code> 时用它恢复 MIE）</td></tr>
+    <tr><td>异常 / 中断</td><td>异常是同步的（指令出错），中断是异步的（外设）。都跳到 <code>mtvec</code> 指向的入口，用 <code>mcause</code> 区分</td><td>向量表第 3 项 HardFault、第 5 项 ecall、后面是外设中断</td></tr>
+    <tr><td>PFIC</td><td>沁恒的"可编程快速中断控制器"，管外设中断的使能、优先级、挂起。对应 ARM 的 NVIC</td><td><code>NVIC_Init()</code>、<code>NVIC_EnableIRQ()</code> 最终写的都是 PFIC</td></tr>
+    <tr><td>硬件压栈（HPE）</td><td>标准 RISC-V 进中断时<b>不</b>自动保存寄存器，要软件压栈。沁恒加了硬件压栈：进中断时自动把一部分寄存器存到内存</td><td>启动代码 <code>csrw 0x804, 3</code>，注释写着 "enable interrupt nesting and hardware stack"</td></tr>
+  </table>
+  </div>
+
+  <div class="note">
+    <b><code>__attribute__((interrupt("WCH-Interrupt-fast")))</code> 到底做了什么</b>
+    这是给编译器看的：<b>"这个函数是中断处理函数，按沁恒的快中断约定生成入口和出口"</b>。
+    编译器于是知道 —— ①函数末尾要 <code>mret</code> 而不是 <code>ret</code>；②返回地址从 <code>mepc</code> 取而不是 <code>ra</code>；
+    ③在 <code>-fast</code> 模式下，只保存<b>自己真正用到</b>的那几个寄存器（其余的靠硬件压栈兜住），所以进中断只要几个周期。<br>
+    如果写成 <code>interrupt("WCH-Interrupt")</code>（不带 fast），编译器会把 32 个寄存器全压一遍 —— 更保险，但慢得多。
+    本工程所有中断都是 <code>-fast</code>。
+  </div>
+
+  <div class="table-wrap">
+  <table>
+    <tr><th>对比项</th><th>ARM Cortex-M3/M4</th><th>CH32V203（RISC-V + 沁恒扩展）</th></tr>
+    <tr><td>进中断时谁保存寄存器</td><td>硬件自动压 8 个寄存器到当前栈</td><td>标准 RISC-V 不压；沁恒靠 HPE 硬件压栈 + 编译器只存剩余部分</td></tr>
+    <tr><td>中断控制器</td><td>NVIC，内建在核里，有 4 位优先级</td><td>PFIC，优先级用 CSR 配置（<code>0x804</code> 控制嵌套）</td></tr>
+    <tr><td>中断函数写法</td><td>普通 C 函数即可（编译器认识 <code>__irq</code> 或直接普通函数）</td><td>必须加 <code>__attribute__((interrupt(...)))</code>，否则末尾 <code>ret</code> 会跑飞</td></tr>
+    <tr><td>指令集</td><td>Thumb-2（16/32 位混合）</td><td>RV32IMAC（含压缩指令 C）</td></tr>
+    <tr><td>向量表</td><td>固定在 0x00000000，可重定位到 VTOR</td><td><code>mtvec</code> 指向 <code>_vector_base</code>，低两位是模式</td></tr>
+  </table>
+  </div>
+
+  <h3 id="sec2">2.2 外设挂在哪条总线上</h3>
+  <p>这是新手最容易踩的一个坑的前置知识：<b>每个外设都必须先"开时钟"</b>，而时钟挂在 APB1 还是 APB2 决定了你该调哪个函数。
+    点下面的方框，看它在哪条总线上、用什么函数开时钟、本工程在哪里开的。</p>
+
+  <div class="fig">
+    <canvas id="busCv" data-h="320"></canvas>
+    <div class="cap">点击方框查看总线归属 —— 紫 = AHB，绿 = APB2，黄 = APB1</div>
+  </div>
+  <div class="out" id="busOut" style="min-height:76px"></div>
+
+  <h2 id="reg">3. 细节拆解：五个外设的寄存器速查</h2>
+  <p class="small muted">寄存器名以 <code>Peripheral/inc/ch32v20x.h</code> 的结构体为准。<b>注意 CH32 的命名和 STM32 不完全一样</b>：
+    捕获/比较模式寄存器叫 <code>CHCTLR1/2</code>（不是 CCMR1/2），状态寄存器叫 <code>STATR</code>（不是 SR），
+    控制寄存器叫 <code>CTLR1</code>（不是 CR1）。</p>
+
+  <h3 id="sec3">3.1 GPIO（<code>GPIO_TypeDef</code>）</h3>
+  <div class="table-wrap">
+  <table>
+    <tr><th>寄存器</th><th>作用</th><th>本工程哪里写它</th></tr>
+    <tr><td><code>CFGLR</code></td><td>引脚 0–7 的模式与速度，<b>每个引脚 4 位</b></td><td><code>GPIO_Init()</code>；gray.c 配 PB3/4/5，motor.c 配 PA4/PA10，led.c 配 PB0</td></tr>
+    <tr><td><code>CFGHR</code></td><td>引脚 8–15，同样是每脚 4 位</td><td><code>GPIO_Init()</code>；PA8/PA9（PWM）、PA15（KEY4）、PB10~PB15</td></tr>
+    <tr><td><code>INDR</code></td><td>只读，引脚<b>当前</b>电平</td><td>Key_Scan() 读按键；<code>SDA_IN()</code> 读 I2C 应答</td></tr>
+    <tr><td><code>OUTDR</code></td><td>输出锁存值（写它也能改电平，但要读-改-写）</td><td>本工程<b>不用</b>，全部走 BSHR/BCR</td></tr>
+    <tr><td><code>BSHR</code></td><td>低 16 位写 1 = 置高；高 16 位写 1 = 拉低。<b>一次写完成两种操作</b></td><td><code>PinWrite()</code>、<code>Select()</code>、<code>SDA_H/SCL_H</code></td></tr>
+    <tr><td><code>BCR</code></td><td>低 16 位写 1 = 拉低</td><td><code>Motor_HardOff()</code>、<code>LedWrite()</code>、<code>SDA_L/SCL_L</code></td></tr>
+    <tr><td><code>LCKR</code></td><td>锁定引脚配置，防止误改</td><td>本工程不用</td></tr>
+  </table>
+  </div>
+
+  <h3 id="sec4">3.2 TIM（<code>TIM_TypeDef</code>）</h3>
+  <div class="table-wrap">
+  <table>
+    <tr><th>寄存器</th><th>作用</th><th>本工程哪里写它</th></tr>
+    <tr><td><code>CTLR1</code></td><td>CEN 计数使能、DIR 计数方向、CMS 对齐模式、ARPE 自动重装预装载</td><td><code>TIM_TimeBaseInit()</code>、<code>TIM_Cmd()</code></td></tr>
+    <tr><td><code>PSC</code></td><td>预分频，计数频率 = 定时器时钟 /(PSC+1)</td><td>TIM4 写 95（96MHz→1MHz）；TIM1 写 0（不分频）</td></tr>
+    <tr><td><code>ATRLR</code></td><td>自动重装值，溢出周期 = (ATRLR+1)</td><td>TIM4 写 999；TIM1 写 4799（20kHz）；编码器写 0xFFFF</td></tr>
+    <tr><td><code>CHCTLR1</code></td><td>CH1/CH2 的模式：OC1M（PWM 模式 1 = 110）、CC1S（输入=01）</td><td><code>TIM_OC1Init()</code>、<code>TIM_EncoderInterfaceConfig()</code></td></tr>
+    <tr><td><code>CCER</code></td><td>通道使能与极性：CC1E（输出使能）、CC1P（低电平有效）</td><td><code>TIM_OC1Init()</code>、<code>TIM_EncoderInterfaceConfig()</code></td></tr>
+    <tr><td><code>CH1CVR</code> / <code>CH2CVR</code></td><td>比较值 = 占空比。计数值小于它时输出有效电平</td><td><code>Apply()</code> 写 CCR；<code>Motor_HardOff()</code> 清 0</td></tr>
+    <tr><td><code>BDTR</code></td><td>MOE 主输出使能（高级定时器专用）、死区时间</td><td><code>TIM_CtrlPWMOutputs()</code> —— 不写 MOE，PWM 引脚永远是低</td></tr>
+    <tr><td><code>CNT</code></td><td>当前计数值</td><td>编码器读位置；<code>Sys_DelayUs()</code> 读它做微秒延时</td></tr>
+    <tr><td><code>SMCFGR</code></td><td>从模式控制：SMS = 001/010/011 是编码器模式</td><td><code>TIM_EncoderInterfaceConfig()</code></td></tr>
+    <tr><td><code>DMAINTENR</code></td><td>中断使能：UIE 更新中断</td><td><code>TIM_ITConfig()</code></td></tr>
+    <tr><td><code>INTFR</code></td><td>中断标志：UIF 更新标志</td><td><code>TIM_GetITStatus()</code> / <code>TIM_ClearITPendingBit()</code></td></tr>
+    <tr><td><code>RPTCR</code></td><td>重复计数器（只有 TIM1 有）</td><td><code>TIM_TimeBaseInit()</code> 写 0</td></tr>
+    <tr><td><code>SWEVGR</code></td><td>软件事件：UG 位让 PSC 立即生效</td><td><code>TIM_TimeBaseInit()</code> 最后一句</td></tr>
+  </table>
+  </div>
+
+  <h3 id="sec5">3.3 ADC（<code>ADC_TypeDef</code>）</h3>
+  <div class="table-wrap">
+  <table>
+    <tr><th>寄存器</th><th>作用</th><th>本工程哪里写/读它</th></tr>
+    <tr><td><code>STATR</code></td><td>EOC 转换完成标志</td><td><code>AdcOnce()</code> 里轮询；<code>ADC_ClearFlag()</code> 清</td></tr>
+    <tr><td><code>CTLR1</code></td><td>SCAN 扫描模式、EOCIE 中断使能</td><td><code>ADC_Init()</code>（本工程单通道，SCAN 关）</td></tr>
+    <tr><td><code>CTLR2</code></td><td>ADON 上电、CONT 连续转换、EXTTRIG/SWSTART 启动、CAL/RSTCAL 校准</td><td><code>ADC_Cmd()</code>、<code>ADC_SoftwareStartConvCmd()</code>、<code>ADC_ResetCalibration()</code></td></tr>
+    <tr><td><code>SAMPTR1/2</code></td><td>每个通道 3 位的采样时间。通道 0–9 在 SAMPTR2，10–17 在 SAMPTR1</td><td><code>ADC_RegularChannelConfig()</code> 写 <code>ADC_SampleTime_239Cycles5</code></td></tr>
+    <tr><td><code>RSQR1/2/3</code></td><td>规则序列：每项 5 位（选通道），RSQR1 低 4 位是序列长度</td><td><code>ADC_RegularChannelConfig()</code> 的 Rank 参数决定写哪个</td></tr>
+    <tr><td><code>RDATAR</code></td><td>转换结果（12 位右对齐）</td><td><code>ADC_GetConversionValue()</code></td></tr>
+  </table>
+  </div>
+
+  <h3 id="sec6">3.4 USART（<code>USART_TypeDef</code>）</h3>
+  <div class="table-wrap">
+  <table>
+    <tr><th>寄存器</th><th>作用</th><th>本工程哪里写/读它</th></tr>
+    <tr><td><code>STATR</code></td><td>RXNE 收到字节、TXE 发送空、TC 发送完成、ORE 溢出</td><td>中断里 <code>USART_GetITStatus()</code> / <code>USART_GetFlagStatus()</code></td></tr>
+    <tr><td><code>DATAR</code></td><td>收发共用一个寄存器。<b>读它同时清 RXNE</b>，写它启动发送</td><td><code>USART_ReceiveData()</code>、<code>USART_SendData()</code></td></tr>
+    <tr><td><code>BRR</code></td><td>波特率分频：高 12 位整数、低 4 位小数</td><td><code>USART_Init()</code> 算完写进去（9600 @48MHz → 0x1388）</td></tr>
+    <tr><td><code>CTLR1</code></td><td>UE 总使能、TE/RE 收发使能、M 字长、PCE 校验、RXNEIE/TXEIE</td><td><code>USART_Init()</code>、<code>USART_Cmd()</code>、<code>USART_ITConfig()</code></td></tr>
+    <tr><td><code>CTLR2</code></td><td>STOP 停止位</td><td><code>USART_Init()</code> 写 1 位停止</td></tr>
+    <tr><td><code>CTLR3</code></td><td>硬件流控</td><td><code>USART_Init()</code> 写 None</td></tr>
+  </table>
+  </div>
+
+  <h3 id="sec7">3.5 FLASH（<code>FLASH_TypeDef</code>）</h3>
+  <div class="table-wrap">
+  <table>
+    <tr><th>寄存器</th><th>作用</th><th>本工程哪里写它</th></tr>
+    <tr><td><code>KEYR</code></td><td>解锁：先写 <code>0x45670123</code>，再写 <code>0xCDEF89AB</code>。写错顺序会锁死到下次复位</td><td><code>FLASH_Unlock()</code>，params.c 保存参数前调用</td></tr>
+    <tr><td><code>CTLR</code></td><td>PG 编程、PER 页擦除、STRT 开始、LOCK 上锁</td><td><code>FLASH_ErasePage()</code>、<code>FLASH_ProgramWord()</code></td></tr>
+    <tr><td><code>STATR</code></td><td>BSY 忙、EOP 操作结束、WRPRTERR 写保护错误</td><td><code>FLASH_WaitForLastOperation()</code> 轮询</td></tr>
+    <tr><td><code>ADDR</code></td><td>要擦除的页地址</td><td><code>FLASH_ErasePage(PAR_ADDR)</code></td></tr>
+    <tr><td><code>ACTLR</code></td><td>增强模式/访问时钟</td><td>本工程不用（<code>FLASH_Access_Clock_Cfg()</code> 改的是 CTLR 的 bit25）</td></tr>
+  </table>
+  </div>
+  <p class="small muted">还有一点和 STM32 不同：<b>这颗芯片的 FLASH 结构体里没有"等待周期（LATENCY）"字段</b>。
+    STM32 跑 96MHz 要配 3 个等待周期，这里没有这个寄存器，所以 <code>SetSysClockTo96_HSE()</code> 只配时钟、不配 Flash —— 不是漏了。</p>
+
+  <h3 id="sec8">3.6 库函数 ↔ 寄存器：一个函数到底写了哪几位</h3>
+  <p>这张表建议对照源码看一遍。左边是你调的函数，中间是它真正写的寄存器，右边是源码行号（<code>Peripheral/src/</code> 下）。</p>
+
+  <div class="table-wrap">
+  <table>
+    <tr><th>库函数</th><th>实际写了哪些寄存器</th><th>关键细节</th></tr>
+    <tr><td><code>GPIO_Init()</code></td><td>CFGLR 或 CFGHR（4 位/脚）；IPU/IPD 时还会写 BSHR/BCR</td><td>把 <code>GPIO_Mode</code> 和 <code>GPIO_Speed</code> 拼成一个 4 位数，左移 <code>pin*4</code> 位塞进去</td></tr>
+    <tr><td><code>TIM_TimeBaseInit()</code></td><td>CTLR1（方向/对齐/CKD）、ATRLR、PSC、RPTCR（仅 TIM1）、SWEVGR（UG）</td><td>最后一句 UG 让 PSC 立即生效，否则要等下一次溢出</td></tr>
+    <tr><td><code>TIM_OC1Init()</code></td><td>CCER（先清 CC1E）、CTLR2、CHCTLR1（OC1M/CC1S）、CH1CVR</td><td>先把输出关掉再改模式，避免改到一半输出一个毛刺</td></tr>
+    <tr><td><code>TIM_Cmd()</code></td><td>CTLR1 的 CEN 位</td><td>只置一位</td></tr>
+    <tr><td><code>TIM_CtrlPWMOutputs()</code></td><td>BDTR 的 MOE 位</td><td>高级定时器必须开，否则引脚不动</td></tr>
+    <tr><td><code>TIM_EncoderInterfaceConfig()</code></td><td>SMCFGR（SMS）、CHCTLR1（CC1S/CC2S）、CCER（CC1P/CC2P）</td><td>把两个通道都切成输入，计数器由硬件根据 A/B 相序加减</td></tr>
+    <tr><td><code>TIM_ITConfig()</code></td><td>DMAINTENR</td><td>不是 CTLR1，别找错</td></tr>
+    <tr><td><code>ADC_RegularChannelConfig()</code></td><td>SAMPTR2/1（采样时间）+ RSQR3/2/1（序列位置）</td><td>Rank 1–6 写 RSQR3，7–12 写 RSQR2，13–16 写 RSQR1</td></tr>
+    <tr><td><code>USART_Init()</code></td><td>CTLR2（STOP）→ CTLR1（字长/校验/收发）→ CTLR3（流控）→ BRR</td><td>先算 <code>25*PCLK/(4*baud)</code>，再拆成整数和小数</td></tr>
+    <tr><td><code>FLASH_ErasePage()</code></td><td>CTLR（PER）→ ADDR（页地址）→ CTLR（STRT）→ 等 STATR.BSY</td><td>擦除是按页（4KB）的，写之前必须先擦</td></tr>
+    <tr><td><code>FLASH_ProgramWord()</code></td><td>CTLR（PG）→ 往目标地址写两次 16 位半字</td><td>一次只写 2 字节，32 位要写两次</td></tr>
+    <tr><td><code>IWDG_*</code></td><td>CTLR（键值）、PSCR、RLDR</td><td>CTLR 是"密码寄存器"：0x5555 解锁、0xAAAA 喂狗、0xCCCC 启动</td></tr>
+  </table>
+  </div>
+
+  <h3 id="sec9">3.7 GPIO_Init 到底怎么翻译那 4 位</h3>
+  <p>这是整页最值得亲手算一遍的地方。库函数的做法只有三步：取低 4 位 → 速度位拼进去 → 左移到位。</p>
+  <div class="code" data-src="s-gpio-mode" data-title="ch32v20x_gpio.c · GPIO_Init() 拼 4 位  第 95–100 行"></div>
+  <p>然后按引脚号循环，把 4 位塞进 CFGLR（引脚 0–7）或 CFGHR（引脚 8–15）：</p>
+  <div class="code" data-src="s-gpio-write" data-title="ch32v20x_gpio.c · 写 CFGLR  第 112–142 行"></div>
+  <p>注意 <code>GPIO_Mode_IPU</code> 那个分支：它除了写 CFGLR，还额外写了一次 <code>BSHR</code> ——
+    因为"上拉输入"是在配置位里选"输入+上下拉"，具体是上拉还是下拉由输出数据寄存器决定。
+    所以配完还得把对应位<b>写成 1</b>（IPU）或 <b>写成 0</b>（IPD）。这就是为什么 <code>GPIO_Init</code> 会碰 BSHR/BCR。</p>
+
+  <h3 id="sec10">3.8 自己算一遍：位操作计算器</h3>
+  <p>拖三个滑块，看这 4 位怎么来的、BSHR/BCR 各该写什么。左边的模式编号对应库函数的枚举值。</p>
+
+  <div class="card flat">
+    <div class="ctrl">
+      <div class="row"><label>端口</label><input id="cPort" type="range" min="0" max="2" step="1" value="0"><span class="val" data-for="cPort"></span></div>
+      <div class="row"><label>引脚号</label><input id="cPin" type="range" min="0" max="15" step="1" value="5"><span class="val" data-for="cPin"></span></div>
+      <div class="row"><label>模式</label><input id="cMode" type="range" min="0" max="7" step="1" value="4"><span class="val" data-for="cMode"></span></div>
+      <div class="row"><label>速度</label><input id="cSpd" type="range" min="1" max="3" step="1" value="1"><span class="val" data-for="cSpd"></span></div>
+    </div>
+    <div class="out" id="bitOut"></div>
+    <div class="bits" id="bitBits"></div>
+  </div>
+
+  <h2 id="manual">4. 手册 / 资料依据：想干什么 → 查哪一章</h2>
+  <p>手里那本《CH32V20x 参考手册》不用从头看。按下面这张表查，每一条都对应一个具体动作。</p>
+  <div class="table-wrap">
+  <table>
+    <tr><th>我想干什么</th><th>查手册的哪一部分</th><th>顺带要看</th></tr>
+    <tr><td>把一个引脚配成输出/输入/复用</td><td>GPIO 与 AFIO 章节（端口配置寄存器）</td><td>引脚复用表：这个脚默认是什么功能</td></tr>
+    <tr><td>开某个外设的时钟</td><td>RCC 章节（APB1/APB2 外设时钟使能寄存器）</td><td>它挂在哪条总线上</td></tr>
+    <tr><td>改主频 / PLL</td><td>RCC 章节（时钟树、PLL 配置、Flash 与时钟的关系）</td><td>各总线的最大频率限制</td></tr>
+    <tr><td>定时器产生 1ms 中断</td><td>通用定时器章节（时基单元：PSC/ATRLR/更新事件）</td><td>中断使能与标志位</td></tr>
+    <tr><td>输出 PWM</td><td>高级/通用定时器章节（输出比较模式、PWM 模式 1）</td><td>高级定时器还要看 BDTR 的 MOE</td></tr>
+    <tr><td>读编码器</td><td>通用定时器章节（编码器接口模式）</td><td>输入滤波（本工程 ICFilter=6）</td></tr>
+    <tr><td>测一个脉冲的宽度</td><td>定时器章节（输入捕获）</td><td>本工程没用到</td></tr>
+    <tr><td>读一个模拟电压</td><td>ADC 章节（规则通道、采样时间、校准）</td><td>ADC 时钟不能超过手册上限</td></tr>
+    <tr><td>串口收发</td><td>USART 章节（波特率、帧格式、状态位）</td><td>本工程只用 8N1、无流控</td></tr>
+    <tr><td>掉电保存参数</td><td>FLASH 章节（解锁序列、页擦除、字编程）</td><td>擦除后读出来不是 0xFF（见第 10 节）</td></tr>
+    <tr><td>程序卡死自动复位</td><td>IWDG 章节（LSI、预分频、重装）</td><td>LSI 频率有偏差，时间是"大约"</td></tr>
+    <tr><td>中断优先级 / 能不能嵌套</td><td>中断与异常章节（PFIC）</td><td>内核 CSR <code>0x804</code> 的嵌套位</td></tr>
+    <tr><td>低功耗</td><td>PWR 章节</td><td>本工程不用（一直 96MHz 全速跑）</td></tr>
+  </table>
+  </div>
+
+  <div class="tip">
+    <b>查手册的顺序</b>
+    先看<b>功能框图</b>确认这个外设能干什么 → 再看<b>寄存器说明</b>找出要写哪几位 → 最后看<b>库函数源码</b>确认它替你写了哪几位。
+    反过来（先看库函数）会不知道为什么要这么写；先看寄存器不看框图，会不知道这些位组合起来是什么功能。
+  </div>
+
+  <h2 id="calc">5. 关键计算</h2>
+
+  <h3 id="sec11">5.1 BSHR 的那一行 <code>set | (clr &lt;&lt; 16)</code> 到底在算什么</h3>
+  <p>先把三个地址位写成掩码：AD0 = PB3 = <code>0x0008</code>，AD1 = PB4 = <code>0x0010</code>，AD2 = PB5 = <code>0x0020</code>。
+    要选通道 <code>ch</code> 时，某一位为 1 就置高、为 0 就拉低：</p>
+  <div class="out" style="margin:12px 0">
+以 ch = 5（二进制 101）为例：
+  bit0 = 1 → AD0 要置高 → set |= 0x0008
+  bit1 = 0 → AD1 要拉低 → clr |= 0x0010
+  bit2 = 1 → AD2 要置高 → set |= 0x0020
+
+  set = 0x0008 | 0x0020 = 0x0028
+  clr = 0x0010
+  clr << 16            = 0x00100000
+
+  BSHR = 0x0028 | 0x00100000 = 0x00100028
+
+写进去的同一瞬间：
+  低 16 位 0x0028 → PB3、PB5 置高
+  高 16 位 0x0010 → PB4 拉低
+三根线同时变，中间不会出现"错误的第三个通道"。
+</div>
+  <div class="code" data-src="s-select" data-title="gray.c · Select()  第 80–88 行"></div>
+  <p>对比一下"三次单独写"会怎样：<code>BSHR=0x0008; BCR=0x0010; BSHR=0x0020;</code> —— 三条指令之间 4051 会短暂看到
+    <code>111</code>（通道 7）或者 <code>001</code>（通道 1）。采样电容只有几 pF，充上就来不及改，读出来的就是隔壁通道的电压。
+    这不需要示波器也能想明白：<b>只要中间态存在，就有被读到的可能</b>。</p>
+
+  <h3 id="sec12">5.2 4 位的含义：CNF 在前，MODE 在后</h3>
+  <div class="table-wrap">
+  <table>
+    <tr><th>4 位值</th><th>CNF[1:0]</th><th>MODE[1:0]</th><th>含义</th><th>库函数枚举</th></tr>
+    <tr><td><code>0000</code></td><td>00</td><td>00</td><td>模拟输入（数字部分断开）</td><td><code>GPIO_Mode_AIN</code> = 0x0</td></tr>
+    <tr><td><code>0100</code></td><td>01</td><td>00</td><td>浮空输入</td><td><code>GPIO_Mode_IN_FLOATING</code> = 0x04</td></tr>
+    <tr><td><code>1000</code></td><td>10</td><td>00</td><td>上下拉输入，具体靠 OUTDR/BSHR 选</td><td><code>GPIO_Mode_IPU</code> = 0x48 / <code>IPD</code> = 0x28</td></tr>
+    <tr><td><code>0001</code></td><td>00</td><td>01</td><td>推挽输出，10MHz</td><td><code>GPIO_Mode_Out_PP</code> + <code>GPIO_Speed_10MHz</code></td></tr>
+    <tr><td><code>0010</code></td><td>00</td><td>10</td><td>推挽输出，2MHz</td><td><code>Out_PP</code> + <code>GPIO_Speed_2MHz</code>（LED）</td></tr>
+    <tr><td><code>0011</code></td><td>00</td><td>11</td><td>推挽输出，50MHz</td><td><code>Out_PP</code> + <code>GPIO_Speed_50MHz</code>（I2C SCL）</td></tr>
+    <tr><td><code>0101</code></td><td>01</td><td>01</td><td>开漏输出，10MHz</td><td><code>GPIO_Mode_Out_OD</code> + 10MHz</td></tr>
+    <tr><td><code>0111</code></td><td>01</td><td>11</td><td>开漏输出，50MHz</td><td><code>Out_OD</code> + 50MHz（I2C SDA）</td></tr>
+    <tr><td><code>1001</code></td><td>10</td><td>01</td><td>复用推挽，10MHz</td><td><code>GPIO_Mode_AF_PP</code>（PWM、串口 TX）</td></tr>
+  </table>
+  </div>
+
+  <h3 id="sec13">5.3 串口波特率：BRR 为什么是 0x1388</h3>
+  <div class="out" style="margin:12px 0">
+USART2 挂在 APB1，PCLK1 = 48MHz，目标 9600 8N1。
+
+库函数的算法（ch32v20x_usart.c 第 138–141 行）：
+  integerdivider = (25 × PCLK) / (4 × baud)
+                 = (25 × 48 000 000) / (4 × 9600)
+                 = 1 200 000 000 / 38 400 = 31250      ← 相当于 USARTDIV × 100
+
+  BRR 高 12 位 = 31250 / 100 = 312 = 0x138
+  BRR 低 4 位  = ((31250 − 312×100) × 16 + 50) / 100
+               = (50 × 16 + 50) / 100 = 850/100 = 8 = 0x8
+
+  BRR = 0x1388
+
+反算实际波特率：
+  USARTDIV = 312 + 8/16 = 312.5
+  baud = 48 000 000 / (16 × 312.5) = 48 000 000 / 5000 = 9600   ✓ 一点误差都没有
+</div>
+
+  <h3 id="sec14">5.4 ADC 一次转换要多久，8 路为什么要 0.8ms</h3>
+  <div class="out" style="margin:12px 0">
+ADCCLK = PCLK2 / 8 = 96MHz / 8 = 12MHz        （gray.c: RCC_ADCCLKConfig(RCC_PCLK2_Div8)）
+
+一次 12 位转换 = 采样时间 + 12.5 个周期（逐次逼近固定开销）
+采样时间取 239.5 周期：
+  总周期 = 239.5 + 12.5 = 252
+  单次时间 = 252 / 12MHz = 21µs                （gray.c 注释写的"约 21us"）
+
+一帧 8 路，每路：切通道 + 等 25µs + 丢 1 次 + 取 2 次平均
+  每路 ≈ 25 + 3×21 = 88µs
+  8 路 ≈ 0.70ms，加上循环开销约 0.8ms
+</div>
+  <p>这就是为什么 <code>Control_Step()</code> 一拍（10ms）里，光是灰度就占掉近 1/10 —— 也是为什么采样时间不能再随便加大。</p>
+
+  <h3 id="sec15">5.5 内存到底用在哪</h3>
+  <div class="table-wrap">
+  <table>
+    <tr><th>段</th><th>大小</th><th>内容</th></tr>
+    <tr><td>Flash <code>.text</code> + <code>.rodata</code></td><td>43668 B</td><td>代码、字符串、字库（oledfont.h 的汉字点阵占了不少）</td></tr>
+    <tr><td>Flash 参数区</td><td>4096 B</td><td>最后一个页，存 Params_t</td></tr>
+    <tr><td>RAM <code>.data</code></td><td>96 B</td><td>有初值的全局变量</td></tr>
+    <tr><td>RAM <code>.bss</code></td><td>2744 B</td><td>g_par、OLED 显存（8×128 = 1024 B）是两块大头</td></tr>
+    <tr><td>RAM 栈</td><td>2048 B（预留）</td><td>链接脚本里 <code>.stack</code> 段，从 0x20005000 向下长</td></tr>
+  </table>
+  </div>
+
+  <h2 id="code">6. 逐段讲解</h2>
+
+  <h3 id="sec16">6.1 TIM_TimeBaseInit：四行写五个寄存器</h3>
+  <p>这个函数短到可以背下来。注意最后一句 <code>SWEVGR = UG</code>：它让刚写进去的 PSC 立刻生效。
+    如果没有这一句，新的预分频要等到下一次更新事件才装进去 —— 期间的第一个周期会偏长。</p>
+  <div class="code" data-src="s-tim" data-title="ch32v20x_tim.c · TIM_TimeBaseInit()  第 81–106 行"></div>
+
+  <h3 id="sec17">6.2 USART_Init：先写三个控制寄存器，最后算 BRR</h3>
+  <p>看它的顺序：STOP → 字长/校验/收发 → 流控 → 最后才算波特率。为什么 BRR 放最后？
+    因为算 BRR 要用 <code>RCC_GetClocksFreq()</code> 读时钟，而读之前先把帧格式定好，逻辑上更清晰 —— 顺序本身不影响结果，但读代码时按这个顺序看最省力。</p>
+  <div class="code" data-src="s-usart" data-title="ch32v20x_usart.c · USART_Init()  第 128–142 行"></div>
+
+  <h3 id="sec18">6.3 ADC_RegularChannelConfig：Rank 决定写哪个寄存器</h3>
+  <p>本工程只用一个通道、Rank=1，所以永远走 <code>RSQR3</code> 分支的那 5 位。但看懂这个分支结构，
+    以后要做多通道扫描（比如一次读 8 路灰度）就知道该往哪写。</p>
+  <div class="code" data-src="s-adc" data-title="ch32v20x_adc.c · ADC_RegularChannelConfig()  第 479–510 行"></div>
+
+  <h3 id="sec19">6.4 FLASH：擦一页、写一个字</h3>
+  <p>注意两件事：①必须先解锁；②<code>FLASH_ProgramWord</code> 是拆成两个 16 位写入的 —— 这颗芯片的编程粒度是半字。</p>
+  <div class="code" data-src="s-flash" data-title="ch32v20x_flash.c · 解锁与页擦除  第 83–88、138–156 行"></div>
+
+  <h3 id="sec20">6.5 IWDG：CTLR 是个"密码"寄存器</h3>
+  <p>IWDG 的四个寄存器里，<code>CTLR</code> 不是普通的控制寄存器，而是靠写不同的键值来做事。
+    所以代码里看不到"置某一位"，只有一串常量。</p>
+  <div class="code" data-src="s-iwdg" data-title="ch32v20x_iwdg.c · 四个函数写四个寄存器（函数间注释省略）  第 32–35、53–56、68–71、80–83 行"></div>
+
+  <h3 id="sec21">6.6 中断函数为什么长这样</h3>
+  <p>属性写在<b>声明</b>上。这是因为编译器在生成函数体时必须先看到这个属性 —— 如果只在定义处写，某些编译顺序下会不生效，函数末尾生成 <code>ret</code>，
+    中断一返回就跳到 <code>ra</code> 指向的随机地址。本工程两个文件都是这个写法。</p>
+  <div class="code" data-src="s-irq" data-title="ch32v20x_it.c · 中断函数声明与 NMI  第 13–26 行"></div>
+
+  <h2 id="start">7. 你自己怎么上手</h2>
+  <div class="steps">
+    <li><b>先读头文件，不读手册</b><br>
+      打开 <code>ch32v20x.h</code>，找到这五个结构体：<code>GPIO_TypeDef</code>、<code>TIM_TypeDef</code>、
+      <code>ADC_TypeDef</code>、<code>USART_TypeDef</code>、<code>IWDG_TypeDef</code>。把成员名抄一遍。
+      抄完你会发现手册里的寄存器名和它们一一对应，只是缩写。
+    </li>
+    <li><b>挑一个库函数，跟到底</b><br>
+      从 <code>GPIO_Init()</code> 开始：读它的 30 行，看 Mode 怎么变成 4 位、怎么左移、写到哪个寄存器。
+      这是"库函数透明化"的第一个成功体验。
+    </li>
+    <li><b>在调试器里看寄存器</b><br>
+      WCH-Link 连上，在 <code>Motor_Init()</code> 后面下断点，看 <code>GPIOA-&gt;CFGHR</code> 的值。
+      PA8 是第 0 个 4 位、PA9 是第 1 个，应该都是 <code>1001</code>（复用推挽 10MHz）。
+    </li>
+    <li><b>自己写一次位操作</b><br>
+      不用库函数，直接写 <code>GPIOB-&gt;BSHR = GPIO_Pin_0;</code> 点亮 LED，再用 <code>BCR</code> 熄灭。
+      确认你能不看代码说出这两个寄存器有什么区别。
+    </li>
+    <li><b>故意不开时钟</b><br>
+      把 <code>Gray_Init()</code> 里的 <code>RCC_APB2PeriphClockCmd(...ADC1...)</code> 注释掉，看会发生什么：
+      ADC 寄存器读回来全是 0，程序卡在等 EOC 的超时里。这个实验比读十遍文档都管用。
+    </li>
+    <li><b>查一次手册定位问题</b><br>
+      假设"PWM 引脚一直是低"，去手册的定时器章节确认 BDTR.MOE 的作用，再回来看 <code>Motor_Init()</code> 里
+      <code>TIM_CtrlPWMOutputs(TIM1, ENABLE)</code> 那一行。
+    </li>
+  </div>
+
+  <h2 id="ex">8. 小练习</h2>
+  <div class="card flat">
+    <p><b>题 1</b>　不查资料，写出把 <code>PB12</code> 配成"推挽输出 50MHz"时，<code>CFGHR</code> 里那 4 位的值，以及它位于第几位到第几位。</p>
+    <p><b>题 2</b>　要同时把 PA0 置高、PA1 拉低、PA2 置高，写出 <code>BSHR</code> 该写的 16 进制值。如果用 <code>BCR</code> 和 <code>BSHR</code> 分两次写，会有什么风险？</p>
+    <p><b>题 3</b>　把 <code>gp</code> 的那两行（<code>.option norelax</code> / <code>la gp, __global_pointer$</code>）删掉，程序会怎么样？为什么汇编里要用 <code>.option norelax</code> 包起来？</p>
+  </div>
+
+  <details>
+    <summary>展开参考答案</summary>
+    <p><b>题 1</b>　PB12 在高 8 位里是第 4 个（12 − 8 = 4），所以占 <code>CFGHR</code> 的 bit19:16。
+      推挽 50MHz：CNF = 00、MODE = 11 → <code>0011</code> = <b>0x3</b>。
+      验证：<code>GPIO_Mode_Out_PP = 0x10</code>，低 4 位是 0；<code>GPIO_Speed_50MHz = 3</code>，
+      <code>0x10 &amp; 0x10</code> 非 0 所以把 3 或进去 → <code>0x3</code>。✓</p>
+    <p><b>题 2</b>　PA0 = 0x0001、PA1 = 0x0002、PA2 = 0x0004。
+      置高：0x0001 | 0x0004 = <b>0x0005</b>；拉低：0x0002。
+      <code>BSHR = 0x0005 | (0x0002 &lt;&lt; 16) = 0x00020005</code>。
+      分两次写的风险是<b>中间态</b>：先写 BSHR 会让 PA0/PA2 变高而 PA1 还是旧值，
+      如果 PA0/PA1/PA2 是驱动同一个外设的三根地址线（正是灰度的 4051），中间态会被下游当成一个有效但错误的通道。
+      另外分两次写还会被中断打断（见第 10 节）。</p>
+    <p><b>题 3</b>　gp 是"小数据区"的基址。RISC-V 编译器默认把全局变量放在 gp 附近，
+      用一条 <code>lw a0, offset(gp)</code> 就能访问，代码更短。gp 没设好，所有全局变量读写都会落到错误的地址 ——
+      读出来是随机值，写进去会踩坏别的内存，通常表现为"程序一进 main 就 HardFault"。<br>
+      <code>.option norelax</code> 是给汇编器的：默认情况下它可能把 <code>la</code>（加载地址）展开成基于 gp 的松弛寻址，
+      而这时 gp 还没设好，就会自己踩自己。用 norelax 强制生成真正的 <code>auipc + addi</code> 两条指令来算地址。</p>
+  </details>
+
+  <h2 id="verify">9. 怎么验证你真的看懂了</h2>
+  <ul class="checks">
+    <li><input type="checkbox" id="c1"><label for="c1">能不看代码说出 <code>GPIO_Mode_IPU</code> 最终写进 CFGLR 的 4 位是 <code>1000</code>，以及为什么还要写一次 BSHR</label></li>
+    <li><input type="checkbox" id="c2"><label for="c2">能在 <code>ch32v20x.h</code> 里指出 TIM 的捕获/比较模式寄存器叫 <code>CHCTLR1</code> 而不是 <code>CCMR1</code></label></li>
+    <li><input type="checkbox" id="c3"><label for="c3">能说出 TIM4 和 TIM1 分别挂在哪条总线、最大计数时钟各是多少</label></li>
+    <li><input type="checkbox" id="c4"><label for="c4">调试器里看 <code>GPIOA-&gt;CFGHR</code>，PA8 那 4 位是 <code>1001</code>（复用推挽 10MHz）</label></li>
+    <li><input type="checkbox" id="c5"><label for="c5">注释掉 ADC 的时钟使能，能预测并观察到"寄存器读回全 0、程序卡在超时"</label></li>
+    <li><input type="checkbox" id="c6"><label for="c6">能用 <code>BSHR</code> 一行同时置位和清零，并说明为什么要这样写</label></li>
+    <li><input type="checkbox" id="c7"><label for="c7">能说出手册里"输出比较模式"和"PWM 模式 1"分别在定时器章节的哪一部分</label></li>
+  </ul>
+
+  <h2 id="pit">10. 踩过的坑</h2>
+  <div class="table-wrap">
+  <table>
+    <tr><th>现象</th><th>原因</th><th>对策</th></tr>
+    <tr><td>照着 STM32 教程写 <code>TIM1-&gt;CCMR1</code>，编译不过</td><td>CH32 的头文件里叫 <code>CHCTLR1</code></td><td>以 <code>ch32v20x.h</code> 为准，别信记忆和网上代码</td></tr>
+    <tr><td>外设配置全写了，读回来全是 0</td><td>忘了 <code>RCC_APBxPeriphClockCmd()</code>，或者总线写错（APB1 写成 APB2）</td><td>每个 Init 的第一句都是开时钟；查第 2.2 节的总线表</td></tr>
+    <tr><td>PWM 引脚一直是低，CCR 明明写了</td><td>高级定时器没开 BDTR.MOE</td><td><code>TIM_CtrlPWMOutputs(TIM1, ENABLE)</code></td></tr>
+    <tr><td>中断一进就 HardFault / 跑飞</td><td>函数没加 <code>__attribute__((interrupt("WCH-Interrupt-fast")))</code>，末尾生成 <code>ret</code></td><td>属性写在声明上；本工程所有 ISR 都有</td></tr>
+    <tr><td>改了某个引脚电平，另一个引脚跟着变</td><td>用 <code>OUTDR |= bit</code> 读-改-写，被中断打断</td><td>改用 <code>BSHR</code>/<code>BCR</code>，单条写指令是原子的</td></tr>
+    <tr><td>串口收到乱码</td><td>BRR 按错的 PCLK 算（把 48M 当成 96M）</td><td><code>USART_Init()</code> 内部会 <code>RCC_GetClocksFreq()</code>，只要时钟配置对就没错</td></tr>
+    <tr><td>参数存进 Flash 后读出来全是怪值</td><td>以为"擦除后是 0xFF"</td><td>CH32V203 擦除后不是 0xFF。params.c 用魔数 + 版本 + 校验和判断有效性</td></tr>
+    <tr><td>ADC 读到的值总是偏小 / 跳动</td><td>采样时间太短，采样电容没充满（源阻抗高时尤其明显）</td><td>把采样时间拉到 239.5 周期；必要时外加运放跟随</td></tr>
+  </table>
+  </div>
+
+  <div class="card flat">
+    <h3 style="margin-top:0" id="sec22">下一步</h3>
+    <p class="small">寄存器看懂了，回到具体的模块去：从 <a href="m-motor.html">电机驱动</a> 开始，
+      每一页都会出现这一页讲过的寄存器。<br>
+      想先弄清"这些外设是怎么被初始化的"，去 <a href="boot.html">上电流程与主循环</a>；
+      想知道"这些引脚接在哪"，去 <a href="hardware.html">硬件接线与电源</a>。</p>
+  </div>
+
+</div>
+</main>
+
+<!-- ==================== 代码源 ==================== -->
+<script type="text/plain" id="s-gpio-mode">
+    currentmode = ((uint32_t)GPIO_InitStruct->GPIO_Mode) & ((uint32_t)0x0F);
+
+    if((((uint32_t)GPIO_InitStruct->GPIO_Mode) & ((uint32_t)0x10)) != 0x00)
+    {
+        currentmode |= (uint32_t)GPIO_InitStruct->GPIO_Speed;
+    }
+</script>
+
+<script type="text/plain" id="s-gpio-write">
+    if(((uint32_t)GPIO_InitStruct->GPIO_Pin & ((uint32_t)0x00FF)) != 0x00)
+    {
+        tmpreg = GPIOx->CFGLR;
+
+        for(pinpos = 0x00; pinpos < 0x08; pinpos++)
+        {
+            pos = ((uint32_t)0x01) << pinpos;
+            currentpin = (GPIO_InitStruct->GPIO_Pin) & pos;
+
+            if(currentpin == pos)
+            {
+                pos = pinpos << 2;
+                pinmask = ((uint32_t)0x0F) << pos;
+                tmpreg &= ~pinmask;
+                tmpreg |= (currentmode << pos);
+
+                if(GPIO_InitStruct->GPIO_Mode == GPIO_Mode_IPD)
+                {
+                    GPIOx->BCR = (((uint32_t)0x01) << pinpos);
+                }
+                else
+                {
+                    if(GPIO_InitStruct->GPIO_Mode == GPIO_Mode_IPU)
+                    {
+                        GPIOx->BSHR = (((uint32_t)0x01) << pinpos);
+                    }
+                }
+            }
+        }
+        GPIOx->CFGLR = tmpreg;
+    }
+</script>
+
+<script type="text/plain" id="s-tim">
+void TIM_TimeBaseInit(TIM_TypeDef *TIMx, TIM_TimeBaseInitTypeDef *TIM_TimeBaseInitStruct)
+{
+    uint16_t tmpcr1 = 0;
+
+    tmpcr1 = TIMx->CTLR1;
+
+    if((TIMx == TIM1) || (TIMx == TIM2) || (TIMx == TIM3) || (TIMx == TIM4) || (TIMx == TIM5))
+    {
+        tmpcr1 &= (uint16_t)(~((uint16_t)(TIM_DIR | TIM_CMS)));
+        tmpcr1 |= (uint32_t)TIM_TimeBaseInitStruct->TIM_CounterMode;
+    }
+
+    tmpcr1 &= (uint16_t)(~((uint16_t)TIM_CTLR1_CKD));
+    tmpcr1 |= (uint32_t)TIM_TimeBaseInitStruct->TIM_ClockDivision;
+
+    TIMx->CTLR1 = tmpcr1;
+    TIMx->ATRLR = TIM_TimeBaseInitStruct->TIM_Period;
+    TIMx->PSC = TIM_TimeBaseInitStruct->TIM_Prescaler;
+
+    if((TIMx == TIM1))
+    {
+        TIMx->RPTCR = TIM_TimeBaseInitStruct->TIM_RepetitionCounter;
+    }
+
+    TIMx->SWEVGR = TIM_PSCReloadMode_Immediate;
+}
+</script>
+
+<script type="text/plain" id="s-usart">
+    RCC_GetClocksFreq(&RCC_ClocksStatus);
+
+    if(usartxbase == USART1_BASE)
+    {
+        apbclock = RCC_ClocksStatus.PCLK2_Frequency;
+    }
+    else
+    {
+        apbclock = RCC_ClocksStatus.PCLK1_Frequency;
+    }
+    integerdivider = ((25 * apbclock) / (4 * (USART_InitStruct->USART_BaudRate)));
+    tmpreg = (integerdivider / 100) << 4;
+    fractionaldivider = integerdivider - (100 * (tmpreg >> 4));
+    tmpreg |= ((((fractionaldivider * 16) + 50) / 100)) & ((uint8_t)0x0F);
+    USARTx->BRR = (uint16_t)tmpreg;
+</script>
+
+<script type="text/plain" id="s-adc">
+void ADC_RegularChannelConfig(ADC_TypeDef *ADCx, uint8_t ADC_Channel, uint8_t Rank, uint8_t ADC_SampleTime)
+{
+    uint32_t tmpreg1 = 0, tmpreg2 = 0;
+
+    if(ADC_Channel > ADC_Channel_9)
+    {
+        tmpreg1 = ADCx->SAMPTR1;
+        tmpreg2 = SAMPTR1_SMP_Set << (3 * (ADC_Channel - 10));
+        tmpreg1 &= ~tmpreg2;
+        tmpreg2 = (uint32_t)ADC_SampleTime << (3 * (ADC_Channel - 10));
+        tmpreg1 |= tmpreg2;
+        ADCx->SAMPTR1 = tmpreg1;
+    }
+    else
+    {
+        tmpreg1 = ADCx->SAMPTR2;
+        tmpreg2 = SAMPTR2_SMP_Set << (3 * ADC_Channel);
+        tmpreg1 &= ~tmpreg2;
+        tmpreg2 = (uint32_t)ADC_SampleTime << (3 * ADC_Channel);
+        tmpreg1 |= tmpreg2;
+        ADCx->SAMPTR2 = tmpreg1;
+    }
+
+    if(Rank < 7)
+    {
+        tmpreg1 = ADCx->RSQR3;
+        tmpreg2 = RSQR3_SQ_Set << (5 * (Rank - 1));
+        tmpreg1 &= ~tmpreg2;
+        tmpreg2 = (uint32_t)ADC_Channel << (5 * (Rank - 1));
+        tmpreg1 |= tmpreg2;
+        ADCx->RSQR3 = tmpreg1;
+    }
+</script>
+
+<script type="text/plain" id="s-flash">
+void FLASH_Unlock(void)
+{
+    /* Authorize the FPEC of Bank1 Access */
+    FLASH->KEYR = FLASH_KEY1;
+    FLASH->KEYR = FLASH_KEY2;
+}
+
+FLASH_Status FLASH_ErasePage(uint32_t Page_Address)
+{
+    FLASH_Status status = FLASH_COMPLETE;
+
+    status = FLASH_WaitForLastOperation(EraseTimeout);
+
+    if(status == FLASH_COMPLETE)
+    {
+        FLASH->CTLR |= CR_PER_Set;
+        FLASH->ADDR = Page_Address;
+        FLASH->CTLR |= CR_STRT_Set;
+
+        status = FLASH_WaitForLastOperation(EraseTimeout);
+
+        FLASH->CTLR &= CR_PER_Reset;
+    }
+
+    return status;
+}
+</script>
+
+<script type="text/plain" id="s-iwdg">
+void IWDG_WriteAccessCmd(uint16_t IWDG_WriteAccess)
+{
+    IWDG->CTLR = IWDG_WriteAccess;
+}
+
+void IWDG_SetPrescaler(uint8_t IWDG_Prescaler)
+{
+    IWDG->PSCR = IWDG_Prescaler;
+}
+
+void IWDG_SetReload(uint16_t Reload)
+{
+    IWDG->RLDR = Reload;
+}
+
+void IWDG_ReloadCounter(void)
+{
+    IWDG->CTLR = CTLR_KEY_Reload;
+}
+</script>
+
+<script type="text/plain" id="s-select">
+static void Select(uint8_t ch)
+{
+    uint32_t set = 0, clr = 0;
+    if (ch & 1) set |= PIN_GRAY_AD0; else clr |= PIN_GRAY_AD0;
+    if (ch & 2) set |= PIN_GRAY_AD1; else clr |= PIN_GRAY_AD1;
+    if (ch & 4) set |= PIN_GRAY_AD2; else clr |= PIN_GRAY_AD2;
+    /* BSHR 高 16 位清零, 低 16 位置位: 三根线同一拍切换, 不出现中间通道 */
+    PIN_GRAY_AD_PORT->BSHR = set | (clr << 16);
+}
+</script>
+
+<script type="text/plain" id="s-irq">
+void NMI_Handler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+void HardFault_Handler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+
+/*********************************************************************
+ * @fn      NMI_Handler
+ * @brief   NMI: 先断电机再停住
+ */
+void NMI_Handler(void)
+{
+    Motor_HardOff();
+    while (1)
+    {
+    }
+}
+</script>
+
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  var $=Site.$, $$=Site.$$;
+
+  /* ============ 总线框图 ============ */
+  var NODES=[
+    {x:60, y:40, w:120,h:44, k:'flash', t:'Flash 64KB', s:'0x00000000', bus:'ahb'},
+    {x:196,y:40, w:120,h:44, k:'sram',  t:'SRAM 20KB',  s:'0x20000000', bus:'ahb'},
+    {x:332,y:40, w:120,h:44, k:'gpio',  t:'GPIOA/B/C',  s:'APB2',       bus:'apb2'},
+    {x:468,y:40, w:120,h:44, k:'adc',   t:'ADC1',       s:'APB2',       bus:'apb2'},
+    {x:604,y:40, w:120,h:44, k:'tim1',  t:'TIM1',       s:'APB2',       bus:'apb2'},
+    {x:140,y:236,w:120,h:44, k:'tim234',t:'TIM2/3/4',   s:'APB1',       bus:'apb1'},
+    {x:276,y:236,w:120,h:44, k:'usart2',t:'USART2',     s:'APB1',       bus:'apb1'},
+    {x:412,y:236,w:120,h:44, k:'iwdg',  t:'IWDG',       s:'LSI',        bus:'apb1'},
+    {x:548,y:236,w:120,h:44, k:'usart1',t:'USART1',     s:'APB2 未用',  bus:'apb2'}
+  ];
+
+  var INFO={
+    flash:  ['Flash 64KB','AHB。不需要开时钟，直接按地址读。','程序 43KB + 参数区 4KB；最后 4KB 在 <code>0x0800F000</code>，由 params.c 独占。'],
+    sram:   ['SRAM 20KB','AHB。不需要开时钟。','.data 96B + .bss 2744B + 栈 2KB（从 0x20005000 向下）。'],
+    gpio:   ['GPIOA / GPIOB / GPIOC','APB2。<code>RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOx, ENABLE)</code>','motor.c / led.c / gray.c / encoder.c / bt.c / imu.c 里各自开。忘了开 = 引脚配置写不进去。'],
+    adc:    ['ADC1','APB2。<code>RCC_APB2PeriphClockCmd(RCC_APB2Periph_ADC1, ENABLE)</code>','gray.c · Gray_Init()。另外 ADCCLK 要单独分频：<code>RCC_ADCCLKConfig(RCC_PCLK2_Div8)</code>。'],
+    tim1:   ['TIM1（高级定时器）','APB2。<code>RCC_APB2PeriphClockCmd(RCC_APB2Periph_TIM1, ENABLE)</code>','motor.c · Motor_Init()。时钟 = PCLK2 = 96MHz。'],
+    tim234: ['TIM2 / TIM3 / TIM4','APB1。<code>RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIMx, ENABLE)</code>','TIM2/3 = 编码器（encoder.c），TIM4 = 1ms 节拍（timer.c）。时钟 = PCLK1×2 = 96MHz，别按 48MHz 算。'],
+    usart2: ['USART2','APB1。<code>RCC_APB1PeriphClockCmd(RCC_APB1Periph_USART2, ENABLE)</code>','bt.c · BT_Init()。BRR 用 PCLK1 = 48MHz 算。'],
+    iwdg:   ['IWDG','独立看门狗，时钟直接来自 LSI（约 40kHz），<b>不需要 RCC 开 APB1 时钟</b>','timer.c · Sys_WatchdogInit()。这也是它"独立"的含义：主时钟挂了它还在跑。'],
+    usart1: ['USART1','APB2（<code>RCC_APB2Periph_USART1</code>）','本工程没用 —— 板上的蓝牙接的是 USART2（PA2/PA3）。列在这里是为了提醒：串口不止一个，别看见 USART 就以为都是 APB1。']
+  };
+
+  var BUSC={ahb:'#818cf8', apb2:'#34d399', apb1:'#fbbf24'};
+  var sel='gpio';
+
+  function drawBus(){
+    var cv=$('#busCv'); if(!cv) return;
+    var dpr=window.devicePixelRatio||1;
+    var W=cv.clientWidth||760, s=W/760, H=Math.round(320*s);
+    cv.width=W*dpr; cv.height=H*dpr; cv.style.height=H+'px';
+    var ctx=cv.getContext('2d');
+    ctx.setTransform(dpr,0,0,dpr,0,0); ctx.clearRect(0,0,W,H);
+    ctx.scale(s,s);
+
+    /* 内核 */
+    ctx.beginPath();
+    var r=10, x=20,y=112,w=150,h=76;
+    ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r);
+    ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath();
+    ctx.fillStyle='rgba(24,34,47,.95)'; ctx.fill();
+    ctx.strokeStyle='#818cf8'; ctx.lineWidth=1.8; ctx.stroke();
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.font='bold 12.5px Consolas,monospace'; ctx.fillStyle='#e6edf7';
+    ctx.fillText('QingKe V4B', 95, 140);
+    ctx.font='10px Consolas,monospace'; ctx.fillStyle='#9fb0c8';
+    ctx.fillText('RV32IMAC 96MHz', 95, 158);
+    ctx.fillText('PFIC / CSR', 95, 174);
+
+    /* 总线横条 */
+    ctx.strokeStyle='#334155'; ctx.lineWidth=10; ctx.lineCap='butt';
+    ctx.beginPath(); ctx.moveTo(178,180); ctx.lineTo(744,180); ctx.stroke();
+    ctx.strokeStyle='#1b2534'; ctx.lineWidth=10;
+    ctx.beginPath(); ctx.moveTo(178,180); ctx.lineTo(180,180); ctx.stroke();
+    ctx.textAlign='left'; ctx.textBaseline='bottom';
+    ctx.font='10px Consolas,monospace'; ctx.fillStyle='#5d7189';
+    ctx.fillText('AHB 系统总线', 190, 172);
+
+    /* 连接线 */
+    NODES.forEach(function(n){
+      ctx.strokeStyle='#2f3d55'; ctx.lineWidth=1.4;
+      ctx.beginPath();
+      if(n.y < 180){ ctx.moveTo(n.x+n.w/2, n.y+n.h); ctx.lineTo(n.x+n.w/2, 180); }
+      else { ctx.moveTo(n.x+n.w/2, n.y); ctx.lineTo(n.x+n.w/2, 180); }
+      ctx.stroke();
+      n._cx=n.x+n.w/2; n._cy=n.y+n.h/2;
+    });
+
+    /* 节点 */
+    NODES.forEach(function(n){
+      var on=(n.k===sel);
+      var col=BUSC[n.bus];
+      ctx.beginPath();
+      var rr=8, X=n.x,Y=n.y,Ww=n.w,Hh=n.h;
+      ctx.moveTo(X+rr,Y); ctx.arcTo(X+Ww,Y,X+Ww,Y+Hh,rr); ctx.arcTo(X+Ww,Y+Hh,X,Y+Hh,rr);
+      ctx.arcTo(X,Y+Hh,X,Y,rr); ctx.arcTo(X,Y,X+Ww,Y,rr); ctx.closePath();
+      ctx.fillStyle = on ? 'rgba(56,189,248,.18)' : 'rgba(17,24,34,.92)';
+      ctx.fill();
+      ctx.strokeStyle = on ? '#38bdf8' : col;
+      ctx.lineWidth = on ? 2.2 : 1.3;
+      ctx.stroke();
+      ctx.textAlign='center'; ctx.textBaseline='middle';
+      ctx.font='bold 11px Consolas,monospace';
+      ctx.fillStyle = on ? '#ffffff' : '#cfe0f5';
+      ctx.fillText(n.t, n.x+n.w/2, n.y+17);
+      ctx.font='9px Consolas,monospace';
+      ctx.fillStyle = col;
+      ctx.fillText(n.s, n.x+n.w/2, n.y+32);
+    });
+
+    /* 图例 */
+    ctx.textAlign='left'; ctx.textBaseline='middle';
+    ctx.font='9.5px Consolas,monospace';
+    var lg=[['#818cf8','AHB'],['#34d399','APB2  (PCLK2=96MHz)'],['#fbbf24','APB1  (PCLK1=48MHz)']];
+    var lx=20;
+    lg.forEach(function(g){
+      ctx.fillStyle=g[0]; ctx.fillRect(lx,300,9,9);
+      ctx.fillStyle='#6c7f9a'; ctx.fillText(g[1], lx+14, 305);
+      lx += 24 + ctx.measureText(g[1]).width;
+    });
+    ctx.fillStyle='#4a5a73';
+    ctx.fillText('点击方框查看归属 · 真实芯片里 APB1/APB2 是经两个桥接器挂在 AHB 上的', 20, 288);
+  }
+
+  function busOut(k){
+    var d=INFO[k]; if(!d) return;
+    $('#busOut').innerHTML='<b>'+d[0]+'</b>\n'+d[1]+'\n'+d[2];
+  }
+
+  var cvb=$('#busCv');
+  if(cvb){
+    cvb.addEventListener('click', function(e){
+      var rect=cvb.getBoundingClientRect();
+      var sx=760/rect.width;
+      var mx=(e.clientX-rect.left)*sx, my=(e.clientY-rect.top)*sx;
+      for(var i=0;i<NODES.length;i++){
+        var n=NODES[i];
+        if(mx>=n.x && mx<=n.x+n.w && my>=n.y && my<=n.y+n.h){ sel=n.k; drawBus(); busOut(n.k); return; }
+      }
+    });
+    drawBus(); busOut('gpio');
+    window.addEventListener('resize', function(){ drawBus(); });
+  }
+
+  /* ============ 位操作计算器 ============ */
+  var PORTS=['GPIOA','GPIOB','GPIOC'];
+  var MODES=[
+    {s:'模拟',   n:'AIN 模拟输入',        v:0x00, cnf:0, mode:0, spd:false},
+    {s:'浮空',   n:'IN_FLOATING 浮空输入', v:0x04, cnf:1, mode:0, spd:false},
+    {s:'下拉',   n:'IPD 下拉输入',        v:0x28, cnf:2, mode:0, spd:false},
+    {s:'上拉',   n:'IPU 上拉输入',        v:0x48, cnf:2, mode:0, spd:false},
+    {s:'推挽',   n:'Out_PP 推挽输出',     v:0x10, cnf:0, mode:1, spd:true},
+    {s:'开漏',   n:'Out_OD 开漏输出',     v:0x14, cnf:1, mode:1, spd:true},
+    {s:'复用推', n:'AF_PP 复用推挽',      v:0x18, cnf:2, mode:1, spd:true},
+    {s:'复用开', n:'AF_OD 复用开漏',      v:0x1C, cnf:3, mode:1, spd:true}
+  ];
+  var SPDS=[null,{n:'10MHz',v:1,b:1},{n:'2MHz',v:2,b:2},{n:'50MHz',v:3,b:3}];
+
+  function hx(v,len){
+    var s=v.toString(16).toUpperCase();
+    while(s.length<len) s='0'+s;
+    return '0x'+s;
+  }
+  function bin(v,len){
+    var s=v.toString(2);
+    while(s.length<len) s='0'+s;
+    return s;
+  }
+
+  function calc(){
+    var pi=+$('#cPort').value, pin=+$('#cPin').value;
+    var mi=+$('#cMode').value, si=+$('#cSpd').value;
+    var M=MODES[mi], S=SPDS[si];
+    var port=PORTS[pi];
+    var mask=(1<<pin)>>>0;
+
+    /* 4 位编码 */
+    var nib=(M.cnf<<2)|M.mode;
+    var cur=nib;
+    var speedNote='（输入模式不用速度位）';
+    if(M.spd){
+      cur = (M.v & 0x0F) | S.b;
+      speedNote='';
+    }
+    var reg = (pin<8) ? 'CFGLR' : 'CFGHR';
+    var pos = (pin<8) ? (pin*4) : ((pin-8)*4);
+
+    /* 自定义 .val 显示 */
+    var eP=document.querySelector('[data-for="cPort"]');
+    var eN=document.querySelector('[data-for="cPin"]');
+    var eM=document.querySelector('[data-for="cMode"]');
+    var eS=document.querySelector('[data-for="cSpd"]');
+    if(eP) eP.textContent=port;
+    if(eN) eN.textContent='P'+port.slice(4)+pin;
+    if(eM) eM.textContent=M.s;
+    if(eS) eS.textContent=M.spd?S.n:'—';
+
+    $('#bitOut').innerHTML=
+      '<span class="k">引脚掩码</span> 1 &lt;&lt; '+pin+' = <b>'+hx(mask,4)+'</b>\n'+
+      '<span class="k">置高</span> '+port+'->BSHR = '+hx(mask,4)+'\n'+
+      '<span class="k">拉低</span> '+port+'->BCR  = '+hx(mask,4)+'\n'+
+      '<span class="k">模式枚举</span> '+M.n+' = '+hx(M.v,2)+'   （&amp; 0x0F = '+hx(M.v&0x0F,2)+'）\n'+
+      '<span class="k">速度位</span> '+(M.spd?('GPIO_Speed_'+S.n+' = '+S.v+' → 拼进低 2 位 '+speedNote):'不拼 '+speedNote)+'\n'+
+      '<span class="k">最终 4 位</span> = <b>'+bin(cur,4)+'</b> = '+hx(cur,1)+'   （CNF[1:0]='+bin(M.cnf,2)+'，MODE[1:0]='+bin(cur&3,2)+'）\n'+
+      '<span class="k">写到哪</span> '+port+'->'+reg+' 的 bit'+(pos+3)+':'+pos+'（第 '+(pin<8?pin:pin-8)+' 个 4 位组）';
+
+    /* 32 位小方块：高亮该引脚在低 16 位里的位置 */
+    var bits='';
+    for(var i=31;i>=0;i--){
+      var cls=(i===pin)?'hl':'';
+      var lab=(i===pin)?'1':'0';
+      bits+='<div class="'+cls+'">'+lab+'</div>';
+    }
+    $('#bitBits').innerHTML=bits;
+  }
+  ['cPort','cPin','cMode','cSpd'].forEach(function(id){ Site.on(id, calc); });
+  calc();
+
+  /* ============ 通道计算器（可选：放在同一张卡片下方） ============ */
+})();
+</script>
+</body>
+</html>

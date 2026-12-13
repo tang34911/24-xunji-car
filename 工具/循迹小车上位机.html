@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>嘻哈队 · 循迹小车上位机</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/font-awesome@4.7.0/css/font-awesome.min.css">
+<style>
+  :root { --surface:#fcfcfb; --ink:#1f2328; --ink2:#5b6270; --grid:#e6e6e3; --s1:#2a78d6; --s2:#eb6834; }
+  body { background:#f3f4f2; color:var(--ink); }
+  .card { background:#fff; border:1px solid #e3e4e0; border-radius:12px; }
+  .mode-card { transition:all .15s; cursor:pointer; }
+  .mode-card:hover { border-color:#2a78d6; }
+  .mode-card.active { border-color:#2a78d6; box-shadow:0 0 0 2px #2a78d633; background:#f5f9ff; }
+  .btn { border-radius:8px; padding:6px 12px; font-size:13px; font-weight:600; border:1px solid #d5d7d2; background:#fff; }
+  .btn:hover { background:#f2f4f7; }
+  .btn:disabled { opacity:.45; cursor:not-allowed; }
+  .btn-pri { background:#2a78d6; color:#fff; border-color:#2a78d6; }
+  .btn-pri:hover { background:#256abf; }
+  .btn-go { background:#1baf7a; color:#fff; border-color:#1baf7a; }
+  .btn-stop { background:#d93025; color:#fff; border-color:#d93025; }
+  input[type=range] { width:100%; accent-color:#2a78d6; }
+  .log-pt { color:#0b7a50; font-weight:600; } .log-err { color:#b3261e; font-weight:600; }
+  .log-tx { color:#2a78d6; } .log-fin { color:#7a4b00; font-weight:700; }
+  #tip { pointer-events:none; }
+</style>
+</head>
+<body class="min-h-screen">
+<div class="max-w-7xl mx-auto p-4 space-y-4">
+
+  <!-- 顶栏 -->
+  <header class="card p-4 flex flex-wrap items-center gap-3">
+    <div class="flex items-center gap-2 mr-auto">
+      <i class="fa fa-car text-2xl text-blue-600"></i>
+      <div>
+        <h1 class="text-lg font-bold">嘻哈队 · 循迹小车上位机</h1>
+        <p class="text-xs text-gray-500">CH32V203C8T6 · 蓝牙 USART2 · 协议 <code>名字:数值</code></p>
+      </div>
+    </div>
+    <label class="text-sm text-gray-600">波特率
+      <select id="baud" class="border rounded px-2 py-1 ml-1">
+        <option value="9600" selected>9600 (蓝牙)</option>
+        <option value="115200">115200</option>
+      </select>
+    </label>
+    <button id="btnConn" class="btn btn-pri" onclick="toggleConnect()"><i class="fa fa-plug"></i> 连接串口</button>
+    <span id="connBadge" class="text-xs px-2 py-1 rounded-full bg-gray-200 text-gray-600">未连接</span>
+  </header>
+
+  <!-- 状态条 -->
+  <section class="card p-3 grid grid-cols-3 md:grid-cols-7 gap-2 text-center">
+    <div><div class="text-xs text-gray-500">状态</div><div id="stState" class="font-bold">—</div></div>
+    <div><div class="text-xs text-gray-500">模式</div><div id="stMode" class="font-bold">—</div></div>
+    <div><div class="text-xs text-gray-500">用时</div><div id="stTime" class="font-bold tabular-nums">—</div></div>
+    <div><div class="text-xs text-gray-500">圈数</div><div id="stLap" class="font-bold">—</div></div>
+    <div><div class="text-xs text-gray-500">已过点</div><div id="stPts" class="font-bold">—</div></div>
+    <div><div class="text-xs text-gray-500">速度档</div><div id="stSpd" class="font-bold">—</div></div>
+    <div><div class="text-xs text-gray-500">故障</div><div id="stFault" class="font-bold">—</div></div>
+  </section>
+
+  <div class="grid lg:grid-cols-3 gap-4">
+    <!-- 左: 模式 + 发车 -->
+    <section class="card p-4 lg:col-span-2 space-y-3">
+      <div class="flex items-center justify-between">
+        <h2 class="font-bold"><i class="fa fa-flag-checkered text-blue-600"></i> 题目模式（点卡片切换）</h2>
+        <span class="text-xs text-gray-500">车头朝 B 放在 A 点 · 切模式需在停车状态</span>
+      </div>
+      <div id="modeGrid" class="grid grid-cols-2 md:grid-cols-4 gap-3"></div>
+      <div class="flex flex-wrap items-center gap-2 pt-1">
+        <button class="btn btn-go text-base px-5" onclick="go()"><i class="fa fa-play"></i> 发车（当前模式）</button>
+        <button class="btn btn-stop text-base px-5" onclick="send('STOP')"><i class="fa fa-stop"></i> 急停</button>
+        <span class="text-sm text-gray-600 ml-2">速度档</span>
+        <div id="spdBtns" class="flex gap-1"></div>
+      </div>
+      <p class="text-xs text-gray-500">
+        <i class="fa fa-info-circle"></i> 发车后小车倒计时 1 秒（标定陀螺零偏，期间别碰车）。正式比赛请用车上 KEY2 发车——题目规定不得遥控。
+      </p>
+    </section>
+
+    <!-- 右: 工具 -->
+    <section class="card p-4 space-y-3">
+      <h2 class="font-bold"><i class="fa fa-wrench text-blue-600"></i> 工具</h2>
+      <div class="grid grid-cols-3 gap-2">
+        <button class="btn" onclick="send('GET')" title="读取全部参数并同步滑条"><i class="fa fa-download"></i> 读参数</button>
+        <button class="btn" onclick="sendAll()"><i class="fa fa-upload"></i> 全部发送</button>
+        <button class="btn btn-pri" onclick="send('SAVE')" title="写入 Flash, 掉电不丢"><i class="fa fa-save"></i> SAVE</button>
+        <button class="btn" onclick="send('CAL')" title="4 秒内把灰度在白底/黑线来回扫"><i class="fa fa-adjust"></i> 灰度校准</button>
+        <button class="btn" onclick="send('GRAY')">灰度值</button>
+        <button class="btn" onclick="send('IMU')">陀螺仪</button>
+        <button class="btn" onclick="send('ODO')" title="手推轮子转 1 圈, 读数 = CPR">编码器</button>
+        <button class="btn" onclick="send('ZERO')">计数清零</button>
+        <button class="btn" onclick="send('STAT')">状态</button>
+        <button class="btn" onclick="if(confirm('两个轮子会以 30% PWM 转 1.5 秒, 车架空了吗?')) send('MT:30')" title="开环转 1.5s, 打印编码器计数, 用来排查堵转故障"><i class="fa fa-cog"></i> 电机测试</button>
+        <button class="btn" onclick="if(confirm('车放在地上(不要架空), 周围留 60cm 空地. 车会先左轮、再右轮各原地转一圈, 用陀螺仪+编码器复核轮距 (固件已写死 116.4mm, 只报告不修改). 开始?')) send('SPIN')" title="用陀螺仪+编码器自动测轮距"><i class="fa fa-refresh"></i> 自动测轮距</button>
+        <button class="btn" onclick="send('LOAD')">LOAD</button>
+        <button class="btn" onclick="if(confirm('恢复默认参数? (不会自动保存)')) send('DEF')">恢复默认</button>
+        <button id="btnTel" class="btn" onclick="toggleTel()"><i class="fa fa-line-chart"></i> 曲线 关</button>
+      </div>
+      <div class="flex gap-2">
+        <input id="cmdIn" class="border rounded px-2 py-1 flex-1 text-sm font-mono" placeholder="手动命令, 如 LKP:0.03" onkeydown="if(event.key==='Enter'){send(this.value);this.value='';}">
+        <button class="btn" onclick="const i=document.getElementById('cmdIn');send(i.value);i.value='';">发送</button>
+      </div>
+    </section>
+  </div>
+
+  <!-- 曲线 -->
+  <section class="card p-4">
+    <div class="flex flex-wrap items-center gap-4 mb-2">
+      <h2 class="font-bold mr-auto"><i class="fa fa-area-chart text-blue-600"></i> 左右轮速度 (mm/s, 最近 10 秒)</h2>
+      <div class="flex items-center gap-4 text-xs text-gray-600" id="legend">
+        <span class="flex items-center gap-1"><svg width="22" height="8"><line x1="0" y1="4" x2="22" y2="4" stroke="#2a78d6" stroke-width="2"/></svg>左 实测</span>
+        <span class="flex items-center gap-1"><svg width="22" height="8"><line x1="0" y1="4" x2="22" y2="4" stroke="#2a78d6" stroke-width="2" stroke-dasharray="4 3"/></svg>左 目标</span>
+        <span class="flex items-center gap-1"><svg width="22" height="8"><line x1="0" y1="4" x2="22" y2="4" stroke="#eb6834" stroke-width="2"/></svg>右 实测</span>
+        <span class="flex items-center gap-1"><svg width="22" height="8"><line x1="0" y1="4" x2="22" y2="4" stroke="#eb6834" stroke-width="2" stroke-dasharray="4 3"/></svg>右 目标</span>
+      </div>
+    </div>
+    <div class="relative">
+      <canvas id="chart" class="w-full" style="height:240px"></canvas>
+      <div id="tip" class="absolute hidden bg-white border rounded shadow px-2 py-1 text-xs"></div>
+    </div>
+    <div class="grid grid-cols-4 gap-2 mt-2 text-center text-sm">
+      <div>线位置 <b id="vPos" class="tabular-nums">—</b> mm</div>
+      <div>航向 <b id="vYaw" class="tabular-nums">—</b>°</div>
+      <div>PWM 左 <b id="vPl" class="tabular-nums">—</b>%</div>
+      <div>PWM 右 <b id="vPr" class="tabular-nums">—</b>%</div>
+    </div>
+    <p class="text-xs text-gray-500 mt-1">点“曲线 开”后小车 10Hz 回传 <code>T:</code> 帧；9600 波特率带宽有限，不调参时建议关闭。</p>
+  </section>
+
+  <!-- 参数 -->
+  <section class="card p-4">
+    <h2 class="font-bold mb-3"><i class="fa fa-sliders text-blue-600"></i> PID 与参数（拖动后点“发”，运行中也能改；满意了点 SAVE）</h2>
+    <div id="paramGrid" class="grid md:grid-cols-2 lg:grid-cols-3 gap-4"></div>
+  </section>
+
+  <!-- 日志 -->
+  <section class="card p-4">
+    <div class="flex items-center mb-2">
+      <h2 class="font-bold mr-auto"><i class="fa fa-terminal text-blue-600"></i> 日志</h2>
+      <label class="text-xs text-gray-500 mr-3"><input type="checkbox" id="hideT" checked> 隐藏 T:/S: 帧</label>
+      <button class="btn" onclick="document.getElementById('log').innerHTML=''">清空</button>
+    </div>
+    <div id="log" class="font-mono text-xs bg-gray-50 border rounded p-2 h-56 overflow-y-auto whitespace-pre-wrap"></div>
+  </section>
+</div>
+
+<script>
+/* ======================= 数据定义 (和固件 params.c / track.c 一一对应) ======================= */
+const MODES = [
+  { n:1, name:'题1  A→B',        limit:'≤15s', desc:'直线(无线)到 B 停车', path:'M14 14 L86 14' },
+  { n:2, name:'题2  A→B→C→D→A', limit:'≤30s', desc:'两段右转弧, 一圈停车', path:'M14 14 L86 14 A18 18 0 0 1 86 50 L14 50 A18 18 0 0 1 14 14' },
+  { n:3, name:'题3  A→C→B→D→A', limit:'≤40s', desc:'对角线 + C→B 左转弧', path:'M14 14 L86 50 A18 18 0 0 0 86 14 L14 50 A18 18 0 0 1 14 14' },
+  { n:4, name:'题4  题3 × 4 圈',  limit:'越快越好', desc:'圈数由 LAPS 决定', path:'M14 14 L86 50 A18 18 0 0 0 86 14 L14 50 A18 18 0 0 1 14 14' },
+];
+const GROUPS = [
+  { title:'循线 (弧上)', icon:'fa-random', items:[
+    ['LKP','循线 P',0,0.15,0.001,0.030], ['LKD','循线 D',0,0.02,0.0001,0.002], ['AFF','曲率前馈',0,2,0.05,1.0] ]},
+  { title:'航向 (直线/对角线)', icon:'fa-compass', items:[
+    ['HKP','航向 P',0,15,0.1,4.0], ['HKD','航向 D',0,2,0.01,0.15], ['LOS','前视 mm',30,600,10,150] ]},
+  { title:'速度环 (每个轮子)', icon:'fa-tachometer', items:[
+    ['SKP','速度 P',0,0.3,0.005,0.05], ['SKI','速度 I',0,3,0.05,0.6], ['SFF','前馈',0,0.2,0.005,0.075] ]},
+  { title:'直线航向微调 (题3/4 偏了调这里)', icon:'fa-crosshairs', items:[
+    ['T1','第1条直线 度',-15,15,0.5,0], ['T2','第2条直线 度',-15,15,0.5,0], ['LT','题4每圈追加 度',-5,5,0.1,0], ['GDM','0锁航向 1LOS',0,1,1,0] ]},
+  { title:'目标速度 mm/s', icon:'fa-road', items:[
+    ['VS','直线速度',50,900,10,400], ['VA','圆弧速度',50,900,10,300], ['VP','进弧减速',50,600,10,220] ]},
+  { title:'电机保护 (防烧)', icon:'fa-shield', items:[
+    ['PWM','PWM 上限 %',10,95,1,80], ['DZL','左死区 %',0,30,0.5,8], ['DZR','右死区 %',0,30,0.5,8], ['SLEW','PWM 斜率',0.5,20,0.5,4] ]},
+  { title:'几何 / 赛道', icon:'fa-arrows-h', items:[
+    ['WD','轮径 mm',20,200,0.5,65], ['PIT','灰度间距',3,30,0.5,12], ['AHD','灰度前伸',0,300,1,100], ['AIM','终点内收',0,150,1,50],
+    ['YSN','出弧航向校正',0,1,0.05,0.5], ['FW','AB 长 mm',300,3000,10,1600], ['FR','弧半径 mm',100,1000,5,400], ['LAPS','题4 圈数',1,9,1,4] ]},
+];
+const STATE_NAME = ['空闲','校准中','倒计时','运行中','完成','故障','电机测试','测轮距'];
+const FAULT_NAME = ['无','手动停','堵转','编码器方向','弧上丢线','找不到弧','航向过大','超时','ADC','编码器干扰'];
+
+/* ======================= 串口 ======================= */
+let port=null, reader=null, writer=null, rxBuf='', telOn=false, curMode=2;
+const $ = id => document.getElementById(id);
+
+async function toggleConnect(){
+  if (port) return disconnect();
+  if (!('serial' in navigator)) { alert('这个浏览器不支持 Web Serial, 请用 Chrome 或 Edge 打开'); return; }
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: +$('baud').value });
+    writer = port.writable.getWriter();
+    setConn(true); log('已连接 @' + $('baud').value, 'pt');
+    readLoop();
+    setTimeout(()=>send('STAT'), 300);
+  } catch(e){ log('连接失败: ' + e.message, 'err'); port=null; }
+}
+async function disconnect(){
+  try { if (reader) await reader.cancel(); if (writer) { writer.releaseLock(); } if (port) await port.close(); } catch(e){}
+  port=reader=writer=null; setConn(false); log('已断开');
+}
+function setConn(on){
+  $('connBadge').textContent = on ? '已连接' : '未连接';
+  $('connBadge').className = 'text-xs px-2 py-1 rounded-full ' + (on ? 'bg-green-100 text-green-700' : 'bg-gray-200 text-gray-600');
+  $('btnConn').innerHTML = on ? '<i class="fa fa-times"></i> 断开' : '<i class="fa fa-plug"></i> 连接串口';
+}
+async function readLoop(){
+  const dec = new TextDecoder();
+  while (port && port.readable) {
+    reader = port.readable.getReader();
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        rxBuf += dec.decode(value, { stream:true });
+        let i;
+        while ((i = rxBuf.indexOf('\n')) >= 0) { onLine(rxBuf.slice(0,i).replace(/\r$/,'')); rxBuf = rxBuf.slice(i+1); }
+      }
+    } catch(e){ log('读串口出错: ' + e.message, 'err'); break; }
+    finally { reader.releaseLock(); }
+  }
+}
+async function send(cmd){
+  cmd = (cmd||'').trim(); if (!cmd) return;
+  if (!writer) { log('未连接, 没发出去: ' + cmd, 'err'); return; }
+  await writer.write(new TextEncoder().encode(cmd + '\n'));
+  log('TX ' + cmd, 'tx');
+}
+const sleep = ms => new Promise(r=>setTimeout(r,ms));
+
+/* ======================= 模式 / 速度档 ======================= */
+function buildModes(){
+  $('modeGrid').innerHTML = MODES.map(m => `
+    <div class="mode-card card p-3" id="mode${m.n}" onclick="selectMode(${m.n})">
+      <svg viewBox="0 0 100 64" class="w-full h-16">
+        <path d="M14 14 L86 14 A18 18 0 0 1 86 50 L14 50 A18 18 0 0 1 14 14" fill="none" stroke="#d5d7d2" stroke-width="1.5" stroke-dasharray="3 3"/>
+        <path d="M86 14 A18 18 0 0 1 86 50 M14 50 A18 18 0 0 1 14 14" fill="none" stroke="#1f2328" stroke-width="2.5"/>
+        <path d="${m.path}" fill="none" stroke="#2a78d6" stroke-width="2" stroke-linejoin="round"/>
+        <g font-size="8" fill="#5b6270" font-weight="700"><text x="6" y="10">A</text><text x="88" y="10">B</text><text x="88" y="60">C</text><text x="6" y="60">D</text></g>
+      </svg>
+      <div class="font-bold text-sm mt-1">${m.name}</div>
+      <div class="text-xs text-gray-500">${m.desc}</div>
+      <div class="text-xs mt-1"><span class="px-1.5 py-0.5 rounded bg-gray-100 text-gray-700">${m.limit}</span></div>
+    </div>`).join('');
+  $('spdBtns').innerHTML = [60,80,100,120,140].map(p=>`<button class="btn" id="spd${p}" onclick="send('SPD:${p}')">${p}%</button>`).join('');
+  highlightMode(curMode);
+}
+function selectMode(n){ curMode = n; highlightMode(n); send('MODE:' + n); }
+function go(){ send('GO:' + curMode); }
+function highlightMode(n){ MODES.forEach(m => $('mode'+m.n).classList.toggle('active', m.n === n)); }
+
+/* ======================= 参数滑条 ======================= */
+function fmt(v, step){ const d = Math.max(0, (String(step).split('.')[1]||'').length); return (+v).toFixed(d); }
+function buildParams(){
+  $('paramGrid').innerHTML = GROUPS.map(g => `
+    <div class="border rounded-lg p-3">
+      <div class="font-semibold text-sm mb-2"><i class="fa ${g.icon} text-gray-500"></i> ${g.title}</div>
+      ${g.items.map(([k,label,min,max,step,def]) => `
+        <div class="mb-2">
+          <div class="flex items-center gap-2 text-sm">
+            <span class="w-24 text-gray-700">${label}</span>
+            <code class="text-xs text-gray-400 w-10">${k}</code>
+            <input type="number" id="n_${k}" class="border rounded px-1 w-20 text-right tabular-nums" min="${min}" max="${max}" step="${step}" value="${fmt(def,step)}"
+                   oninput="$('r_${k}').value=this.value">
+            <button class="btn py-0.5 px-2" onclick="sendParam('${k}')">发</button>
+          </div>
+          <input type="range" id="r_${k}" min="${min}" max="${max}" step="${step}" value="${def}"
+                 oninput="$('n_${k}').value=fmt(this.value,${step})">
+        </div>`).join('')}
+    </div>`).join('');
+}
+function sendParam(k){ send(k + ':' + $('n_'+k).value); }
+async function sendAll(){ for (const g of GROUPS) for (const it of g.items) { sendParam(it[0]); await sleep(60); } }
+function syncParam(k, v){
+  const n = $('n_'+k), r = $('r_'+k); if (!n) return;
+  n.value = fmt(v, n.step); r.value = v;
+  n.classList.add('bg-green-50'); setTimeout(()=>n.classList.remove('bg-green-50'), 800);
+}
+function toggleTel(){ telOn = !telOn; send('TEL:' + (telOn?1:0)); $('btnTel').innerHTML = '<i class="fa fa-line-chart"></i> 曲线 ' + (telOn?'开':'关'); }
+
+/* ======================= 接收解析 ======================= */
+function onLine(line){
+  if (!line) return;
+  if (line.startsWith('T:')) { onTel(line.slice(2).split(',').map(Number)); if (!$('hideT').checked) log(line); return; }
+  if (line.startsWith('S:')) { onStat(line.slice(2).split(',').map(Number)); if (!$('hideT').checked) log(line); return; }
+  // GET 回来的参数行: "LKP:0.0300  循线P ..."
+  const m = line.match(/^(?:OK\s+(?:\(.*?\)\s*)?)?([A-Z]{2,4}):(-?[\d.]+)/);
+  if (m) syncParam(m[1], parseFloat(m[2]));
+  let cls = '';
+  if (/^PT /.test(line)) cls = 'pt';
+  else if (/^(STOP @|FINISH)/.test(line)) cls = 'fin';
+  else if (/FAULT|^ERR/.test(line)) cls = 'err';
+  if (/未知命令/.test(line)) { log('⚠ 车上固件不认识这个命令: 多半还是旧固件, 请在 MounRiver 重新编译并烧录 24循迹小车 工程', 'err'); }
+  log(line, cls);
+}
+function onStat(a){
+  const [st, mode, ms, lap, laps, pts, fault, spd] = a;
+  $('stState').textContent = STATE_NAME[st] ?? st;
+  $('stState').style.color = st===3 ? '#0b7a50' : st===5 ? '#b3261e' : '';
+  $('stMode').textContent = 'M' + mode;
+  $('stTime').textContent = (ms/1000).toFixed(2) + ' s';
+  $('stLap').textContent = lap + ' / ' + laps;
+  $('stPts').textContent = pts;
+  $('stSpd').textContent = spd + '%';
+  $('stFault').innerHTML = fault ? '<i class="fa fa-exclamation-triangle"></i> ' + (FAULT_NAME[fault]||fault) : '无';
+  $('stFault').style.color = fault && fault !== 1 ? '#b3261e' : '';
+  if (mode >= 1 && mode <= 4) { curMode = mode; highlightMode(mode); }
+  [60,80,100,120,140].forEach(p => $('spd'+p).classList.toggle('btn-pri', p===spd));
+}
+
+/* ======================= 曲线 (canvas, 10s 窗口, 悬停十字线) ======================= */
+const SER = [ // [索引, 颜色, 虚线, 名称]
+  [0,'#2a78d6',false,'左 实测'], [2,'#2a78d6',true,'左 目标'],
+  [1,'#eb6834',false,'右 实测'], [3,'#eb6834',true,'右 目标'] ];
+const pts = []; const WIN = 10000; let hoverX = null;
+function onTel(a){
+  pts.push({ t: performance.now(), v: a });
+  while (pts.length && pts[0].t < performance.now() - WIN) pts.shift();
+  $('vPos').textContent = a[4]; $('vYaw').textContent = a[5]; $('vPl').textContent = a[6]; $('vPr').textContent = a[7];
+}
+function draw(){
+  const c = $('chart'), dpr = window.devicePixelRatio || 1;
+  const W = c.clientWidth, H = c.clientHeight;
+  if (c.width !== W*dpr) { c.width = W*dpr; c.height = H*dpr; }
+  const g = c.getContext('2d'); g.setTransform(dpr,0,0,dpr,0,0);
+  g.fillStyle = '#fcfcfb'; g.fillRect(0,0,W,H);
+  const L = 44, R = 64, T = 8, B = 22, now = performance.now();
+  let ymax = 200, ymin = 0; for (const p of pts) for (let i=0;i<4;i++) { ymax = Math.max(ymax, p.v[i]); ymin = Math.min(ymin, p.v[i]); }
+  ymax = Math.ceil(ymax/100)*100; ymin = Math.floor(ymin/100)*100;   // 负速度也画出来: 编码器方向反了一眼能看到
+  const X = t => L + (t - (now-WIN)) / WIN * (W-L-R), Y = v => T + (1 - (v-ymin)/(ymax-ymin)) * (H-T-B);
+  // 网格 + 轴
+  g.font = '11px system-ui'; g.fillStyle = '#5b6270'; g.strokeStyle = '#e6e6e3'; g.lineWidth = 1;
+  for (let k=0;k<=4;k++){ const v = ymin + (ymax-ymin)*k/4, y = Y(v); g.beginPath(); g.moveTo(L,y); g.lineTo(W-R,y); g.stroke(); g.textAlign='right'; g.fillText(Math.round(v), L-6, y+4); }
+  g.textAlign='center'; for (let s=0;s<=10;s+=2) g.fillText((s-10)+'s', X(now-WIN+s*1000), H-6);
+  if (!pts.length){ g.textAlign='center'; g.fillText('还没有数据: 连接后点“曲线 开”', (L+W-R)/2, H/2); return requestAnimationFrame(draw); }
+  // 折线
+  for (const [i,col,dash] of SER){
+    g.strokeStyle = col; g.lineWidth = 2; g.setLineDash(dash ? [5,4] : []); g.lineJoin='round';
+    g.beginPath(); pts.forEach((p,k)=>{ const x=X(p.t), y=Y(p.v[i]); k? g.lineTo(x,y) : g.moveTo(x,y); }); g.stroke();
+  }
+  g.setLineDash([]);
+  // 右端直接标注 (只标实测两条)
+  const lastP = pts[pts.length-1]; g.textAlign='left'; g.fillStyle='#1f2328';
+  const ly = [[Y(lastP.v[0]),'左 '+lastP.v[0]],[Y(lastP.v[1]),'右 '+lastP.v[1]]].sort((a,b)=>a[0]-b[0]);
+  if (ly[1][0]-ly[0][0] < 12) ly[1][0] = ly[0][0] + 12;
+  ly.forEach(([y,t]) => g.fillText(t, W-R+6, y+4));
+  // 悬停十字线
+  const tip = $('tip');
+  if (hoverX !== null && hoverX > L && hoverX < W-R){
+    let best = pts[0]; for (const p of pts) if (Math.abs(X(p.t)-hoverX) < Math.abs(X(best.t)-hoverX)) best = p;
+    const x = X(best.t); g.strokeStyle='#9aa0a6'; g.beginPath(); g.moveTo(x,T); g.lineTo(x,H-B); g.stroke();
+    for (const [i,col] of SER){ g.fillStyle=col; g.beginPath(); g.arc(x,Y(best.v[i]),4,0,7); g.fill(); g.strokeStyle='#fcfcfb'; g.lineWidth=2; g.stroke(); }
+    tip.innerHTML = `<b>${((best.t-now)/1000).toFixed(1)} s</b><br>` + SER.map(([i,,,n])=>`${n}: <b>${best.v[i]}</b>`).join('<br>') + `<br>PWM ${best.v[6]} / ${best.v[7]} %`;
+    tip.style.left = Math.min(x+10, W-150)+'px'; tip.style.top='10px'; tip.classList.remove('hidden');
+  } else tip.classList.add('hidden');
+  requestAnimationFrame(draw);
+}
+$('chart').addEventListener('mousemove', e => { hoverX = e.offsetX; });
+$('chart').addEventListener('mouseleave', () => { hoverX = null; });
+
+/* ======================= 日志 ======================= */
+function log(s, cls=''){
+  const el = $('log'), d = document.createElement('div');
+  d.textContent = new Date().toLocaleTimeString() + '  ' + s;
+  if (cls) d.className = 'log-' + cls;
+  el.appendChild(d); while (el.childNodes.length > 400) el.removeChild(el.firstChild);
+  el.scrollTop = el.scrollHeight;
+}
+
+buildModes(); buildParams(); requestAnimationFrame(draw);
+log('提示: 电脑先和蓝牙模块配对 (HC-05 默认 PIN 1234), 会多出一个 COM 口, 连接时选它, 波特率 9600');
+</script>
+</body>
+</html>

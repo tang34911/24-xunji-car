@@ -1,0 +1,16 @@
+# MounRiver 编译产物 (每次 Build 重新生成)
+24循迹小车/obj/
+*.elf
+*.map
+*.lst
+*.o
+*.d
+
+# 调试时临时截的图
+/6a968f2140e8457be077c3f364f45a38.png
+
+# 编辑器 / 系统
+.vscode/
+*.bak
+Thumbs.db
+.DS_Store

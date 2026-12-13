@@ -1,0 +1,479 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 5 · MPU6050 陀螺仪 · 循迹小车拆解</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="m-imu">
+<div id="sidebar"></div>
+<button id="mobileBtn">☰</button>
+<div id="toc"></div>
+
+<main id="main">
+<div class="wrap">
+
+  <div class="topbar">
+    <div class="crumb">模块 05 / 10 · <b>感知层</b></div>
+    <div class="spacer"></div>
+    <span class="pill">imu.c</span><span class="pill gray">MPU6050</span><span class="pill gray">软件 I2C</span>
+  </div>
+
+  <h1>MPU6050 陀螺仪</h1>
+  <p class="muted">直线段地上没有线，车凭什么知道自己还是正的？靠一颗十几块的陀螺，和一次必须做对的零偏标定。</p>
+
+  <div class="card">
+    <h2 id="role" style="margin-top:0">1. 它到底要解决什么</h2>
+    <p>赛道四角有半圆弧、贴着黑线；<b>四条直线上什么都没有</b>，一千多毫米，灰度读回来永远全白。这段路唯一的位姿来源是轮子：左右编码器差值除以轮距就是转角。可这是条<b>开环积分</b>链路 —— 打滑、轮径差 0.5%、地面有灰，误差全加进去，而且<b>不会自己纠回来</b>。1 m 直线，0.5% 的轮径差就够让车斜着撞墙。</p>
+    <p>陀螺补的就是这块：它测<b>角速度</b>，不看地面不看轮子，短时间积分出的航向非常准（10 秒内零点几度）。注意"短时间"——它不是绝对参考，只是比轮子可靠得多。</p>
+
+    <div class="table-wrap">
+    <table>
+      <tr><th>约束</th><th>为什么</th><th>代码里的对策</th></tr>
+      <tr><td>量程得够</td><td>角速度命令上限 3 rad/s ≈ 172 °/s，实测单轮转圈更快</td><td>±500 °/s，近 3 倍余量；再小会削顶，读数卡在 ±32767</td></tr>
+      <tr><td>零偏必须扣掉</td><td>静止 raw 不是 0，几十个 LSB；积分 10 秒就是好几度</td><td>发车前 1 秒静止标定，<code>s_bias</code> 以 LSB 存着，每次读都减</td></tr>
+      <tr><td>振动会进陀螺</td><td>减速箱、轮子、车架的几百赫兹机械噪声</td><td>片内 DLPF 42Hz 先滤，10ms 控制周期再平均</td></tr>
+      <tr><td>模块可能掉线</td><td>杜邦线松、供电抖、焊点裂</td><td>连续 5 次读失败判掉线，<code>Imu_Ok()=0</code>，退回编码器</td></tr>
+    </table>
+    </div>
+  </div>
+
+  <h2 id="principle">2. 器件原理：它测的是角速度，不是角度</h2>
+  <p>这是新人最大的误解。MPU6050 里的陀螺是一个<b>振动着的 MEMS 音叉</b>：芯片转动时科里奥利力把振动往侧向推，位移由电容检出，正比于<b>角速度</b>。所以 raw 是"此刻转多快"（°/s），<b>不是"已经转了多少度"</b>。要角度只有一条路：积分。</p>
+  <div class="out" style="margin:12px 0">
+θ(t) = ∫ω dt ≈ Σ ω(k)·dt        每 10ms 一拍:
+    raw 65  → 1.0 °/s  → 这一拍转了 1.0 × 0.01 = 0.01 °
+    raw 655 → 10  °/s  → 这一拍转了 10  × 0.01 = 0.1  °
+误差也一起积分: 每拍 0.01 °, 1000 拍(10 秒) = 10 °
+</div>
+  <p>积分是双刃剑：噪声和零偏一起攒，且<b>永远无法自愈</b>。这个模块一半的代码都在伺候"积分别飘"这一件事。</p>
+
+  <h3 id="sec1">2.1 为什么只用 Z 轴</h3>
+  <p>车在地面做平面运动，位姿只有 x、y 和偏航角。模块平放时偏航轴正好是 Z 轴，<code>board.h</code> 写死 <code>IMU_YAW_AXIS 2</code>，地址是算出来的：<code>REG_GZ_H = 0x43 + 2×2 = 0x47</code>。X/Y 测的是俯仰和横滚，车过接缝、加减速时一直在晃，对平面导航<b>只有噪声没有信息</b>。</p>
+
+  <h3 id="sec2">2.2 为什么不做 6 轴融合</h3>
+  <p>三条理由。一，<b>要的是航向不是姿态</b>：yaw 绕着重力方向，加速度计根本测不到 yaw，融合只能给 pitch/roll，而车不需要。二，<b>融合会带滞后</b>：互补滤波/卡尔曼本质是低通，典型 20~50ms 延迟，航向环 P=4.0 经不起这点滞后。三，<b>动态下加速度计是错的</b>：过弯的向心加速度、加速的纵向加速度和重力混在一起分不开，融合会算出"车在倾斜"的假姿态。</p>
+  <div class="note">短时间、纯平面 → 陀螺裸积分最准最简单；要长时间、要倾角 → 才上融合。别为了"看起来高级"给自己加一个带延迟的环节。</div>
+
+  <h2 id="pins">3. 引脚与连接</h2>
+  <div class="table-wrap">
+  <table>
+    <tr><th>模块脚</th><th>接到</th><th>说明</th></tr>
+    <tr><td>VCC / GND</td><td>3V3 / GND</td><td>必须共地，否则 I2C 电平没有参考</td></tr>
+    <tr><td>SCL</td><td><b>PB6</b></td><td>软件 I2C 时钟，推挽输出</td></tr>
+    <tr><td>SDA</td><td><b>PB7</b></td><td>开漏输出，靠模块板 4.7k 上拉才读得到 ACK</td></tr>
+    <tr><td>AD0</td><td>GND / 3V3</td><td>接地 = 0xD0（7 位 0x68），接高 = 0xD2（0x69）</td></tr>
+    <tr><td>INT</td><td><b>PC13</b></td><td>不用，但必须配成上拉输入，不能悬空</td></tr>
+  </table>
+  </div>
+
+  <h3 id="sec3">3.1 为什么用软件 I2C</h3>
+  <p>三个实际原因：<b>引脚随便挑</b>（PB6/PB7 不是 I2C1 默认脚，硬件 I2C 要重映射还会打架）；<b>一份实现两处用</b>（<code>i2c_soft.c</code> 同时伺候 OLED 和陀螺）；<b>不会卡死</b>（等待都是固定拍数 <code>Dly(b-&gt;dly)</code>，没有 while 死等，模块掉线顶多读回 0xFF，主循环照跑）。<code>s_bus</code> 里的 <code>14</code> 就是半周期延时拍数，线长、边沿变缓时加大它。</p>
+
+  <h3 id="sec4">3.2 AD0 与 PC13</h3>
+  <p>7 位地址 <code>0b1101000</code>，加读写位凑成 8 位：写 <code>0xD0</code>、读 <code>0xD1</code>，AD0 拉高整体 +1。<code>Imu_Init()</code> 不猜，<b>先探测</b>：0xD0 有应答就用它，没有就试 0xD2，都没有直接返回 0。</p>
+  <p>INT 是推挽输出，但<b>上电复位期间是高阻</b>。MCU 这边也悬空的话，CMOS 输入停在阈值附近，一点干扰就来回翻转，既费电又往电源灌噪声，所以配 <code>GPIO_Mode_IPU</code> 把电平钉死。不用它做中断是因为主循环本来就 10ms 轮询一次，1kHz 采样保证每次都有新数据。</p>
+
+  <h2 id="manual">4. 手册依据：每个值都是算过的</h2>
+  <div class="table-wrap">
+  <table>
+    <tr><th>寄存器</th><th>地址</th><th>值</th><th>含义与理由</th></tr>
+    <tr><td>PWR_MGMT_1</td><td>0x6B</td><td><code>0x80</code></td><td>软复位。热复位时芯片没断电、寄存器还是上次乱配的样子，先复位才有确定起点。</td></tr>
+    <tr><td>PWR_MGMT_1</td><td>0x6B</td><td><code>0x01</code></td><td>SLEEP=0，CLKSEL=001 = X 轴陀螺 PLL。内部 8MHz RC 随温度漂、零偏跟着漂；PLL 依赖陀螺，必须先退出休眠再选。</td></tr>
+    <tr><td>SMPLRT_DIV</td><td>0x19</td><td><code>0x00</code></td><td>1kHz/(1+0)=1kHz。控制周期 10ms，保证每次读到新样本；分频反而会重复读到同一帧。</td></tr>
+    <tr><td>CONFIG</td><td>0x1A</td><td><code>0x03</code></td><td>DLPF 陀螺 42Hz / 加速度 44Hz，延迟 4.9ms。更宽振动进积分；更窄（5Hz，延迟 19ms）航向环滞后发飘。</td></tr>
+    <tr><td>GYRO_CONFIG</td><td>0x1B</td><td><code>0x08</code></td><td>±500 °/s，65.5 LSB/(°/s)，是命令上限 172 °/s 的近 3 倍。±250 会削顶，±2000 分辨率只剩 16.4。</td></tr>
+    <tr><td>GYRO_XOUT_H</td><td>0x43</td><td>只读</td><td>三轴角速度，高字节在前。Z 轴在 0x47，代码用 <code>0x43+2×轴号</code> 算。</td></tr>
+    <tr><td>ACCEL_XOUT_H</td><td>0x3B</td><td>只读</td><td>连读 14 字节 = 加速度 6 + 温度 2 + 陀螺 6。诊断时看重力落在哪个轴。</td></tr>
+    <tr><td>WHO_AM_I</td><td>0x75</td><td>只读</td><td>固定 0x68（AD0=1 时 0x69）。浮空读回 0xFF、时序不对读回 0x00，这就是 <code>s_ok</code> 的判据。</td></tr>
+  </table>
+  </div>
+  <div class="tip"><b>0x68 只是"常见值"</b>：兼容片 6500/9250 的 WHO_AM_I 是 0x70/0x71/0x73。所以代码只判 <code>who != 0x00 &amp;&amp; who != 0xFF</code>，不写死 0x68，否则换片模块就得改固件。</div>
+
+  <h2 id="calc">5. 关键计算：一个 LSB 到底值多少</h2>
+  <div class="out" style="margin:12px 0">
+灵敏度 = 32768 / 500 = 65.536 ≈ 65.5 LSB/(°/s)
+反过来说  1 LSB = 1 / 65.5 = 0.015267 °/s
+
+① raw → °/s（除以 65.5）
+   raw   655  →  655 / 65.5  =  10.000 °/s
+   raw   327  →  327 / 65.5  =   4.992 °/s
+   raw -1310  → -1310 / 65.5 = -20.000 °/s
+
+② °/s → rad/s（乘 π/180 = 0.0174533）
+   10.000 × 0.0174533 =  0.174533 rad/s
+    4.992 × 0.0174533 =  0.087120 rad/s
+  -20.000 × 0.0174533 = -0.349066 rad/s
+
+③ 校验满量程: 32767 / 65.5 = 500.3 °/s ≈ ±500  ✓
+
+④ 零偏 1 LSB 有多严重
+   10 s → 0.015267 × 10 = 0.153 °
+   60 s → 0.015267 × 60 = 0.916 °
+
+⑤ 0.5 °/s 的零偏 = 0.5 × 65.5 = 32.75 LSB（肉眼看 raw 只差 33 个数）
+   10 s 后航向偏 0.5 × 10 = 5.0 °
+   1 m 直线（400 mm/s，2.5 s）横向偏
+     ≈ ½·b·t²·v = ½ × 0.008727 × 2.5² × 400 = 10.9 mm
+</div>
+  <div class="warn"><b>为什么必须数值标定</b>：0.5 °/s 的零偏在串口上只是"静止显示 33 而不是 0"，肉眼看不出，10 秒就是 5°。这个数<b>每片都不同</b>、还随温度变（手册给的零偏范围是 ±20 °/s），查不到，只能现场测。</div>
+
+  <div class="card flat">
+    <h3 style="margin-top:0" id="sec5">5.1 动手看：零偏是怎么把航向拐跑的</h3>
+    <p class="small muted">蓝色实线是真实角度 ω·t，红色虚线是积分出来的 (ω+bias)·t。默认把 ω 放在 0：真实角度是一条水平线，积分那条却一路爬到 bias×10 —— 那一条斜线的终点就是你跑完这段路白白多出来的角度。再把 ω 拖到 30，看两条线如何一起抬起来、但间距永远是 bias×t。</p>
+    <div class="ctrl" style="margin:10px 0">
+      <div class="row"><label>零偏 bias</label><input id="bias" type="range" min="-2" max="2" step="0.05" value="0.5"><span class="val" data-for="bias" data-unit="°/s"></span></div>
+      <div class="row"><label>真实角速度 ω</label><input id="omega" type="range" min="-90" max="90" step="1" value="0"><span class="val" data-for="omega" data-unit="°/s"></span></div>
+    </div>
+    <div class="fig">
+      <canvas id="biasCv" data-h="250"></canvas>
+      <div class="cap">横轴时间 0~10 s，纵轴角度 °。两线在 t=10s 处的竖直距离就是 bias×10，即纯靠积分攒出的航向误差。</div>
+    </div>
+    <div class="out" id="biasOut"></div>
+    <p class="small muted">把 bias 拖回 0，两条线完全重合 —— 这就是发车前那 1 秒静态标定的价值。</p>
+  </div>
+
+  <div class="card flat">
+    <h3 style="margin-top:0" id="sec6">5.2 量程换算小工具</h3>
+    <p class="small muted">同一个 raw，不同量程下代表的角速度差 8 倍。改 <code>GYRO_CONFIG</code> 之前先用它算一遍。</p>
+    <div class="btnrow" id="convBtns">
+      <button class="btn" data-fs="250">±250 °/s</button>
+      <button class="btn" data-fs="500">±500 °/s</button>
+      <button class="btn" data-fs="1000">±1000 °/s</button>
+      <button class="btn" data-fs="2000">±2000 °/s</button>
+      <span class="pill gray" id="fsNow">±500 °/s</span>
+    </div>
+    <div class="ctrl" style="margin:10px 0">
+      <div class="row"><label>raw 读数</label><input id="raw" type="range" min="-32768" max="32767" step="1" value="655"><span class="val" data-for="raw"></span></div>
+    </div>
+    <div class="out" id="convOut"></div>
+  </div>
+
+  <h2 id="code">6. 代码逐段拆</h2>
+
+  <h3 id="sec7">6.1 两条最底层的 I2C 事务</h3>
+  <p>整个模块只有两种操作：写一个字节、读一串字节。这俩写对，上面全是业务逻辑。</p>
+  <div class="code" data-src="s-write" data-title="imu.c · WriteReg()  第 30–39 行"></div>
+  <div class="code" data-src="s-read" data-title="imu.c · ReadRegs()  第 41–53 行"></div>
+  <div class="steps">
+    <li><b>写：Start → 地址+W → 寄存器号 → 数据 → Stop</b>，用 <code>ok &amp;=</code> 累积而不是 <code>ok =</code>，任何一步 NACK 都记下来。为什么错了还继续发？I2C 事务一开头就必须发完或至少发 Stop，否则从机一直拉着 SDA 等时钟，总线锁死。</li>
+    <li><b>读：两次 Start</b>。第一次写地址+W 和寄存器号，然后<b>不发 Stop，直接再来一次 Start</b> —— 重复起始条件。一旦 Stop，从机会把内部地址指针复位，读到的就不是你要的寄存器。</li>
+    <li><b>地址最低位置 1 变读</b>：<code>s_addr | 1</code>，0xD0→0xD1、0xD2→0xD3。两个地址都是偶数，这一位恒为 0，可以放心或。</li>
+    <li><b>最后一字节 NACK</b>：<code>i+1 &lt; n</code> 除最后一个都 ACK，最后回 NACK 表示"够了"。不回的话从机继续往 SDA 推数据，紧接着的 Stop 做不干净。</li>
+  </div>
+
+  <h3 id="sec8">6.2 Imu_Init：顺序本身就是设计</h3>
+  <div class="code" data-src="s-init" data-title="imu.c · Imu_Init()  第 55–86 行"></div>
+  <div class="steps">
+    <li><b>开 GPIOB/GPIOC 时钟</b>。CH32 外设时钟默认全关，不开就写寄存器等于写空气（读回来还是 0）。</li>
+    <li><b>PC13 先配成上拉输入</b>，在碰 I2C 之前做，别让 INT 脚在配置期间悬空。</li>
+    <li><b>探测地址</b>，都不通立刻 <code>return 0</code>：宁可让上层知道"没有陀螺"，也别拿着不存在的设备一路读。</li>
+    <li><b>软复位 + 等十几毫秒</b>（400000 次 nop，循环本身还有指令），再写四个配置：退出休眠选 PLL、1kHz 不分频、DLPF 44Hz、±500dps。时钟源必须在退出 SLEEP 之后设。</li>
+    <li><b>最后读 WHO_AM_I 验收</b>。写完不算完，读回合理值才算芯片真在干活；0x00 / 0xFF 都判失败。</li>
+  </div>
+  <div class="warn"><b>这段延时的隐患</b>：只等十几毫秒，实测这颗够用。但换便宜兼容片后若 <code>IMU</code> 读回 <code>who=0x00</code>，第一件事是把 400000 加大到 2000000（约 60~80ms）再试，而不是怀疑接线。</div>
+
+  <h3 id="sec9">6.3 读一帧角速度</h3>
+  <div class="code" data-src="s-gz" data-title="imu.c · ReadGzRaw()  第 105–111 行"></div>
+  <div class="code" data-src="s-rate" data-title="imu.c · Imu_ReadRate()  第 113–128 行"></div>
+  <p><code>ReadGzRaw</code> 读 2 字节，<code>(b[0]&lt;&lt;8)|b[1]</code> 再强转 <code>int16_t</code> —— 强转是负数的关键，不做的话 −1 会变成 65535。<code>Imu_ReadRate</code> 那一行返回里塞了四件事：扣零偏（<code>s_bias</code> 是 float，不能先转 int）、LSB→°/s→rad/s、乘 <code>GYRO_DIR</code> 改方向（<code>board.h</code> 写死 −1，实测右转原始 Z 为负）、以及前面那个失败计数器。</p>
+  <div class="note"><b>读失败返回"上一帧"而不是 0</b>：返回 0 等于告诉航向环"我没在转"，闭环以为姿态稳住了，继续按错误方向跑；返回上一帧至少是<b>冻结</b>。而且只冻结 5 拍（约 50ms），超过就交给编码器。这类"退化时给什么值"的决定比主逻辑更值得想清楚。</div>
+
+  <h3 id="sec10">6.4 零偏标定：Begin / Feed / End</h3>
+  <div class="code" data-src="s-bias" data-title="imu.c · 零偏标定三件套  第 130–148 行"></div>
+  <p>为什么拆三个函数？标定必须<b>跨越多拍</b>，而控制循环每 10ms 才回来一次：<code>Begin</code> 清账，每拍 <code>Feed</code> 累加，时间到 <code>End</code> 结账，谁都不用阻塞等待。</p>
+  <div class="steps">
+    <li><b>为什么取平均</b>。静止噪声是零均值白噪声，N 个样本平均后标准差降到 1/√N：100 个样本（1 秒）噪声只剩 1/10。最朴素也最优。</li>
+    <li><b>为什么 <code>s_bias_n &gt;= 20</code> 才认</b>。少于 20 说明几乎没采到（比如刚上电就发车），宁可保持 <code>s_bias=0</code>，也别把 3 个样本的平均当"精确零偏"——错误的零偏比没零偏更糟。</li>
+    <li><b>为什么存 LSB</b>。扣减在 <code>Imu_ReadRate</code> 里做，只在显示时 <code>Imu_BiasDps()</code> 才换算，少一次精度损失、少一次搞混单位的机会。</li>
+  </div>
+
+  <h3 id="sec11">6.5 控制层怎么接</h3>
+  <div class="code" data-src="s-ctrl" data-title="control.c · Control_Step() 里的陀螺分支  第 600–626 行"></div>
+  <p><code>Control_Start()</code> 先 <code>Imu_BiasBegin()</code> 再进 <code>ST_ARM</code> 倒计时 1 秒 —— 这 1 秒不是摆样子，它就是标定窗口：ARM 里每拍调一次 <code>Imu_BiasFeed()</code>，1 秒正好 100 个样本，结束时 <code>Imu_BiasEnd()</code>。</p>
+  <p>拿到 rate 后 <code>dyaw = rate * dt</code> 积分，<code>dt</code> 来自 <code>Sys_Millis()</code> 差值并夹在 1~50ms 之间，防止某拍卡顿炸积分；<code>Imu_Ok()</code> 为 0 就落到 <code>else</code> 分支用 <code>dyaw_enc</code> —— <b>少一个传感器是"变差"，不是"不能跑"</b>，这是整个设计的兜底。</p>
+  <div class="tip"><b>一个反直觉的结论</b>：<code>GYRO_ONLINE_BIAS</code> 默认是 0（关闭）。它用"陀螺减编码器"跟踪残余零偏，假设左右轮计数完全对称；实测两轮速度比 0.994~0.996，算法会学到假零偏、车在直线上画龙。更"聪明"的估计不如一次老实的一秒静止标定 —— 工程要盯住假设，不盯算法有多花哨。</div>
+
+  <h2 id="write">7. 你自己怎么写这个模块（从空文件开始）</h2>
+  <div class="steps">
+    <li><b>先只读 WHO_AM_I</b>。五行事：Start、写地址、写 0x75、重复起始、读一字节。串口打出 0x68 就成了大半，这一步会暴露地址错、接线反、缺上拉三个问题。</li>
+    <li><b>配寄存器</b>。照第 4 节的表逐个写，每写一个都读回来对比，确认真的进去了。</li>
+    <li><b>读单轴 raw</b>。从 0x47 连读 2 字节拼 <code>int16_t</code>，10ms 打一次。手转模块看数是否正负对称变化，不做任何换算。</li>
+    <li><b>换算</b>。加 <code>/65.5*0.0174533</code>，和手机陀螺仪 App 对量级；同时实测定符号，写成一个宏。</li>
+    <li><b>静止标零偏</b>。采 100 个样本取平均存成 bias，读时减掉。标定期间别碰车，标完再打静止读数应在 ±0.05 °/s 内。</li>
+    <li><b>积分成航向</b>。<code>yaw += rate*dt</code>，dt 用毫秒差。手转 90° 再转回来，看角度是否回到 0 附近 —— 回不到就是零偏没扣干净。</li>
+    <li><b>做掉线保护</b>。失败计数、连续 5 次判死、<code>Imu_Ok()</code> 给上层，再写一个"没陀螺也能跑"的退化分支。不做这步，现场拔一次线整场报废。</li>
+  </div>
+
+  <h2 id="ex">8. 填空练习：把多字节读的时序补全</h2>
+  <p>三个空分别考：重复起始、读地址怎么来、最后一字节为什么 NACK。先自己填，再展开对答案。</p>
+  <div class="code" data-src="s-ex" data-title="练习 · 补全 ReadRegs()"></div>
+  <details>
+    <summary>展开参考答案</summary>
+    <div class="note" style="margin:10px 0">
+      <p><b>③</b> <code>SI2C_Start(&amp;s_bus);</code> —— 重复起始。这里<b>不能</b> <code>SI2C_Stop</code>：一旦 Stop 总线释放，从机认为事务结束并把内部地址指针复位，接下来读的就不是这个寄存器了。</p>
+      <p><b>④</b> <code>s_addr | 1</code> —— 0xD0/0xD2 最低位本来就是 0（写），置 1 得到读地址 0xD1/0xD3。</p>
+      <p><b>⑤</b> <code>(uint8_t)(i + 1 &lt; n)</code> —— 除最后一字节外都 ACK（传 1），最后一个传 0 即 NACK。<code>SI2C_Read</code> 内部 <code>if (ack) SDA_L</code> 拉低 SDA 表示"还要"，否则放开让主机发 Stop。</p>
+    </div>
+    <div class="code" data-src="s-read" data-title="imu.c · ReadRegs() 原版  第 41–53 行"></div>
+  </details>
+
+  <h2 id="test">9. 怎么验证它真的对了</h2>
+  <ul class="checks">
+    <li><input type="checkbox" id="c1"><label for="c1">发 <code>IMU</code>，显示 <code>MPU6050 OK who=0x68</code>（兼容片可能是 0x70/0x71/0x73）</label></li>
+    <li><input type="checkbox" id="c2"><label for="c2">车放桌上别动，发 <code>IMU:0</code> 清零，等 10 秒再发 <code>IMU</code>：控制用航向漂移 &lt; 1°</label></li>
+    <li><input type="checkbox" id="c3"><label for="c3">慢慢右转 90°，<code>IMU</code> 显示 +90±3°；左转 −90±3°（反了改 <code>GYRO_DIR</code>）</label></li>
+    <li><input type="checkbox" id="c4"><label for="c4">平放时重力 Z ≈ 1.0g、X/Y ≈ 0 —— 一行看出模块装歪没有</label></li>
+    <li><input type="checkbox" id="c5"><label for="c5">运行中拔掉 SDA 线：车不停不失控，<code>IMU</code> 显示 <code>NONE</code>，航向切到编码器</label></li>
+    <li><input type="checkbox" id="c6"><label for="c6">发车倒计时那 1 秒故意碰一下车，跑起来航向明显偏 —— 反证零偏标定确实吃到了数据</label></li>
+  </ul>
+
+  <h2 id="pit">10. 踩过的坑</h2>
+  <div class="table-wrap">
+  <table>
+    <tr><th>现象</th><th>真正的原因</th><th>怎么解决</th></tr>
+    <tr><td>右转显示 −90</td><td>模块装反或符号与约定相反</td><td><code>GYRO_DIR</code> 写死 −1，换模块只改这一行；别做运行中自动翻转，会震荡</td></tr>
+    <tr><td>静止时航向一直往一边漂</td><td>零偏没标，或标定那 1 秒有人碰车</td><td>发车前松手；打印 <code>Imu_BiasDps()</code>，正常在 ±0.5 °/s 内</td></tr>
+    <tr><td>读数乱跳、偶尔整帧 0xFF</td><td>软件 I2C 太快、线太长、板上没上拉</td><td><code>dly</code> 从 14 加到 30；缩短线；确认 4.7k 上拉</td></tr>
+    <tr><td>一插上模块就"死机"</td><td>SDA/SCL 接反，或模块吃 5V 而 MCU 是 3V3</td><td>先只接 VCC/GND 量电压，再单接 SCL/SDA；接反不烧，但总线会拉死</td></tr>
+    <tr><td><code>IMU</code> 显示 <code>who=0x00</code></td><td>复位延时不够，芯片还没醒</td><td>400000 加大到 2000000；仍不行再查供电</td></tr>
+    <tr><td>直线跑偏但陀螺静止很稳</td><td>不是 IMU 的事，是轮径/轮距参数错</td><td>发 <code>SPIN</code> 自动测轮距，对照 <code>WD</code> 参数</td></tr>
+    <tr><td>积分角度比实际转得多</td><td>把 °/s 当成 °，或忘乘 <code>dt</code></td><td>记住 <code>rate</code> 是 rad/s，<code>dyaw = rate*dt</code> 才是弧度</td></tr>
+  </table>
+  </div>
+
+  <p class="small muted">陀螺给"瞬时转多快"，编码器给"走了多远"，两者在控制层汇合成位姿。回 <a href="index.html">目录</a> 看 <a href="m-encoder.html">编码器测速</a> 或 <a href="arch.html">整体架构</a>。</p>
+
+</div>
+</main>
+
+<script type="text/plain" id="s-write">
+static uint8_t WriteReg(uint8_t reg, uint8_t val)
+{
+    uint8_t ok;
+    SI2C_Start(&s_bus);
+    ok  = SI2C_Write(&s_bus, s_addr);
+    ok &= SI2C_Write(&s_bus, reg);
+    ok &= SI2C_Write(&s_bus, val);
+    SI2C_Stop(&s_bus);
+    return ok;
+}
+</script>
+
+<script type="text/plain" id="s-read">
+static uint8_t ReadRegs(uint8_t reg, uint8_t *buf, uint8_t n)
+{
+    uint8_t i, ok;
+    SI2C_Start(&s_bus);
+    ok  = SI2C_Write(&s_bus, s_addr);
+    ok &= SI2C_Write(&s_bus, reg);
+    SI2C_Start(&s_bus);
+    ok &= SI2C_Write(&s_bus, (uint8_t)(s_addr | 1));
+    if (!ok) { SI2C_Stop(&s_bus); return 0; }
+    for (i = 0; i < n; i++) buf[i] = SI2C_Read(&s_bus, (uint8_t)(i + 1 < n));
+    SI2C_Stop(&s_bus);
+    return 1;
+}
+</script>
+
+<script type="text/plain" id="s-init">
+uint8_t Imu_Init(void)
+{
+    uint8_t who = 0;
+    volatile uint32_t d;
+
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB | RCC_APB2Periph_GPIOC, ENABLE);
+    {
+        /* PC13 = MPU INT, 不用, 配成上拉输入防悬空 */
+        GPIO_InitTypeDef g = {0};
+        g.GPIO_Pin = GPIO_Pin_13; g.GPIO_Mode = GPIO_Mode_IPU; g.GPIO_Speed = GPIO_Speed_2MHz;
+        GPIO_Init(GPIOC, &g);
+    }
+    SI2C_Init(&s_bus);
+
+    if (SI2C_Probe(&s_bus, 0xD0))      s_addr = 0xD0;   /* AD0 = 0 */
+    else if (SI2C_Probe(&s_bus, 0xD2)) s_addr = 0xD2;   /* AD0 = 1 */
+    else { s_ok = 0; return 0; }
+
+    WriteReg(REG_PWR1, 0x80);                    /* 复位 */
+    for (d = 0; d < 400000; d++) { __asm volatile ("nop"); }   /* ~10ms+ */
+    WriteReg(REG_PWR1, 0x01);                    /* 退出休眠, 时钟用 X 轴陀螺 PLL */
+    WriteReg(REG_SMPLRT, 0x00);
+    WriteReg(REG_CONFIG, 0x03);                  /* DLPF 44Hz */
+    WriteReg(REG_GYRO, 0x08);                    /* ±500 dps */
+
+    ReadRegs(REG_WHOAMI, &who, 1);
+    s_who = who;
+    /* 0x68 = MPU6050, 0x70/0x71/0x73 = 6500/9250 等兼容片, 都能用 */
+    s_ok = (who != 0x00 && who != 0xFF);
+    s_fail = 0;
+    return s_ok;
+}
+</script>
+
+<script type="text/plain" id="s-gz">
+static uint8_t ReadGzRaw(int16_t *out)
+{
+    uint8_t b[2];
+    if (!ReadRegs(REG_GZ_H, b, 2)) return 0;
+    *out = (int16_t)((b[0] << 8) | b[1]);
+    return 1;
+}
+</script>
+
+<script type="text/plain" id="s-rate">
+float Imu_ReadRate(void)
+{
+    int16_t raw;
+    if (!s_ok) return 0.0f;
+    if (!ReadGzRaw(&raw))
+    {
+        if (++s_fail >= 5) s_ok = 0;        /* 连续 5 次失败 -> 认定掉线, 退回编码器 */
+        raw = s_last_raw;
+    }
+    else
+    {
+        s_fail = 0;
+        s_last_raw = raw;
+    }
+    return ((float)raw - s_bias) / LSB_PER_DPS * DEG2RAD * GYRO_DIR;
+}
+</script>
+
+<script type="text/plain" id="s-bias">
+void Imu_BiasBegin(void) { s_bias_sum = 0.0f; s_bias_n = 0; }
+
+void Imu_BiasFeed(void)
+{
+    int16_t raw;
+    if (s_ok && ReadGzRaw(&raw))
+    {
+        s_bias_sum += raw;
+        s_bias_n++;
+        s_last_raw = raw;
+    }
+}
+
+void Imu_BiasEnd(void)
+{
+    if (s_bias_n >= 20) s_bias = s_bias_sum / (float)s_bias_n;
+}
+
+float Imu_BiasDps(void) { return s_bias / LSB_PER_DPS; }
+</script>
+
+<script type="text/plain" id="s-ctrl">
+    if (s_state == ST_ARM || (s_state == ST_SPIN && s_spin_ph == 0))
+    {
+        Imu_BiasFeed();                             /* 静止时累计陀螺零偏 */
+        dyaw = 0;
+    }
+    else if (Imu_Ok())
+    {
+        float rate = Imu_ReadRate();
+        float enc_rate = dyaw_enc / dt;
+
+        /* 在线零偏: 直线段轮子不打滑, 编码器角速度可信. 车基本直行时,
+         * 陀螺和编码器之差就是残余零偏, 用 3s 时间常数慢慢跟踪 */
+        if (GYRO_ONLINE_BIAS && s_state == ST_RUN && s_steer == STEER_HEADING &&
+            Absf(enc_rate) < 0.15f && s_v > 100.0f)
+        {
+            s_gbias += (dt / 3.0f) * ((rate - enc_rate) - s_gbias);
+            s_gbias = Clampf(s_gbias, -0.02f, 0.02f);
+        }
+        rate -= s_gbias;
+        dyaw = rate * dt;
+        /* 陀螺方向已实测写死 (board.h GYRO_DIR), 不再运行中自动翻转 */
+        if (s_state != ST_RUN && !s_chk_cal) s_chk_ctrl += dyaw;
+    }
+    else
+    {
+        dyaw = dyaw_enc;                            /* 没有 MPU6050: 编码器算航向 */
+    }
+</script>
+
+<script type="text/plain" id="s-ex">
+/* 练习: 从 reg 开始连读 n 个字节到 buf. 把 ③④⑤ 三处补全. */
+static uint8_t ReadRegs(uint8_t reg, uint8_t *buf, uint8_t n)
+{
+    uint8_t i, ok;
+    SI2C_Start(&s_bus);
+    ok  = SI2C_Write(&s_bus, s_addr);                  /* ① 地址 + 写 */
+    ok &= SI2C_Write(&s_bus, reg);                     /* ② 要读哪个寄存器 */
+    __________;                                        /* ③ 不发 Stop, 发什么? */
+    ok &= SI2C_Write(&s_bus, (uint8_t)(s_addr | __));   /* ④ 读地址怎么来? */
+    if (!ok) { SI2C_Stop(&s_bus); return 0; }
+    for (i = 0; i < n; i++)
+        buf[i] = SI2C_Read(&s_bus, (uint8_t)(__________));  /* ⑤ 最后一字节回什么? */
+    SI2C_Stop(&s_bus);
+    return 1;
+}
+</script>
+
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  var $ = Site.$;
+
+  function drawBias(){
+    var b = +$('#bias').value, w = +$('#omega').value, T = 10, N = 200;
+    var truth = [], meas = [], i, t;
+    for (i = 0; i <= N; i++){
+      t = T * i / N;
+      truth.push([t, w * t]);
+      meas.push([t, (w + b) * t]);
+    }
+    var span = Math.max(6, Math.abs(w) * T * 1.15, Math.abs(w + b) * T * 1.15);
+    Site.Plot('biasCv', {
+      xmin: 0, xmax: T, ymin: -span, ymax: span,
+      xlabel: '时间 t / s', ylabel: '角度 / °',
+      series: [
+        {pts: truth, color: '#38bdf8', width: 2.5},
+        {pts: meas,  color: '#fb7185', width: 2.5, dash: [6, 4]}
+      ]
+    });
+    var lat = 0.5 * (b * Math.PI / 180) * 6.25 * 400;   /* 400mm/s 跑 1m 用 2.5s */
+    $('#biasOut').innerHTML =
+      '零偏 bias = ' + b.toFixed(2) + ' °/s    （' + (b * 65.5).toFixed(1) + ' LSB）\n' +
+      '真实角速度 ω = ' + w.toFixed(0) + ' °/s    积分 10 秒\n' +
+      '──────────────────────────────────\n' +
+      '真实角度   = ω·t         = ' + (w * T).toFixed(1) + ' °\n' +
+      '积分角度   = (ω+bias)·t  = ' + ((w + b) * T).toFixed(1) + ' °\n' +
+      '<b>10 秒后误差 = bias × 10 = ' + (b * T).toFixed(2) + ' °</b>\n' +
+      '若直线 400 mm/s 跑 1 m（2.5 s），横向偏 ≈ ½·b·t²·v = ' + lat.toFixed(1) + ' mm';
+  }
+  ['bias', 'omega'].forEach(function(id){ Site.on(id, drawBias); });
+  drawBias();
+
+  var fs = 500, SENS = {250: 131.0, 500: 65.5, 1000: 32.8, 2000: 16.4};
+
+  function hex4(r){
+    var s = Math.abs(r).toString(16).toUpperCase();
+    while (s.length < 4) s = '0' + s;
+    return (r < 0 ? '-0x' : '0x') + s;
+  }
+
+  function conv(){
+    var raw = +$('#raw').value, s = SENS[fs];
+    var dps = raw / s, rad = dps * Math.PI / 180;
+    $('#convOut').innerHTML =
+      'raw = ' + raw + '   (' + hex4(raw) + ')    量程 ±' + fs + ' °/s → ' + s.toFixed(1) + ' LSB/(°/s)\n' +
+      '角速度 = ' + raw + ' / ' + s.toFixed(1) + ' = <b>' + dps.toFixed(3) + ' °/s</b>\n' +
+      '       = ' + dps.toFixed(3) + ' × 0.0174533 = <b>' + rad.toFixed(4) + ' rad/s</b>\n' +
+      '占满量程 ' + (Math.abs(raw) / 32768 * 100).toFixed(1) + ' %   ' +
+      '满量程校验: 32767 / ' + s.toFixed(1) + ' = ' + (32767 / s).toFixed(0) + ' °/s';
+    $('#fsNow').textContent = '±' + fs + ' °/s';
+  }
+  Site.on('raw', conv);
+  Site.$$('#convBtns .btn').forEach(function(btn){
+    btn.addEventListener('click', function(){
+      fs = +btn.getAttribute('data-fs');
+      conv();
+    });
+  });
+  conv();
+})();
+</script>
+</body>
+</html>

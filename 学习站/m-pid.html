@@ -1,0 +1,579 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 7 · PID 控制器 · 循迹小车拆解</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="m-pid">
+<div id="sidebar"></div>
+<button id="mobileBtn">☰</button>
+<div id="toc"></div>
+
+<main id="main">
+<div class="wrap">
+
+  <div class="topbar">
+    <div class="crumb">模块 07 / 10 · <b>算法层</b></div>
+    <div class="spacer"></div>
+    <span class="pill">pid.c</span><span class="pill gray">56 行</span><span class="pill gray">4 个环</span>
+  </div>
+
+  <h1>PID 控制器</h1>
+  <p class="muted">电机不认"占空比 50%"，它只认"现在转多快"。PID 就是每 10ms 盯着误差、把油门修一次的那个人 —— 全车四个环，共用这 56 行。</p>
+
+  <div class="card">
+    <h2 id="role" style="margin-top:0">1. 它到底要解决什么</h2>
+    <p>蓝牙发 <code>V400</code>，意思是每秒 400mm。开环的做法是 <code>PWM = 400/1250×100 = 32%</code> 直接丢给电机层。
+      它的问题不是"不准"，是<b>不准得没规律</b>：同一个 32%，满电跑 400，亏电跑 350，换块电池又是 380。</p>
+
+    <div class="table-wrap">
+    <table>
+      <tr><th>现场会发生什么</th><th>开环为什么扛不住</th><th>闭环怎么接住</th></tr>
+      <tr><td>电池 12.6V 掉到 11.0V</td><td>同样占空比，转速掉一成</td><td>编码器测速，误差自己变大，PID 抬头补</td></tr>
+      <tr><td>左右电机差 3%~5%</td><td>直走 1m 能偏 30mm</td><td>每轮一个独立速度环，各补各的</td></tr>
+      <tr><td>轮子瞬间打滑</td><td>编码器测的是轮速不是车速，读数虚高</td><td>低通滤短时扰动，前馈兜底</td></tr>
+      <tr><td>接缝、压线、摩擦变化</td><td>维持同速所需的力矩变了</td><td>I 项慢慢补上</td></tr>
+      <tr><td>执行器有 80% 硬上限</td><td>目标太高时 PID 一直要"更多"，越积越多</td><td>输出限幅 + 抗饱和（6.4）</td></tr>
+    </table>
+    </div>
+    <p class="small muted">开环给的是电压，我们要的是速度；中间隔着电机、减速箱、地面和电池，这四样全在变。</p>
+  </div>
+
+  <h2 id="theory">2. 原理：位置式 PID 的离散形式</h2>
+  <div class="out" style="margin:12px 0">
+连续形式：
+
+    u(t) = kp·e(t) + ki·∫e(τ)dτ + kd·de(t)/dt
+
+离散形式（本项目，每 10ms 一次）：
+
+    e   = target - measured
+    I  += ki · e · dt                 |I| <= i_max
+    D   = (e - prev_e) / dt           再走一阶低通 d_lpf
+    out = kp·e + I + kd·D             |out| <= out_max
+  </div>
+  <p><code>ki</code> 的量纲要注意：连续式里是 1/s，离散式乘了 dt 才是无量纲。写成 <code>I += ki·e·dt</code> 的好处是，只要 dt 传对，换控制周期后同样的 ki 仍对应同样的物理积分速度。</p>
+
+  <div class="table-wrap">
+  <table>
+    <tr><th>项</th><th>它看的是</th><th>只剩这一项</th><th>调过头</th></tr>
+    <tr><td><b>P</b></td><td>此刻差多少</td><td>永远差一截，但快、不乱</td><td>来回振荡，电机"嗡嗡"</td></tr>
+    <tr><td><b>I</b></td><td>过去一直差多少</td><td>静差没了，但起步慢、饱和后猛冲</td><td>周期一两秒的低频摆动</td></tr>
+    <tr><td><b>D</b></td><td>误差正往哪变</td><td>超调大，到位还要晃两下</td><td>把噪声当信号，尖叫发烫</td></tr>
+  </table>
+  </div>
+
+  <h3 id="sec1">2.1 为什么用位置式，不用增量式</h3>
+  <p>增量式只给 Δu，靠执行器那侧的累加器记住绝对值。本项目不行：<code>Motor_Set()</code> 要的是"这拍给 60%"，
+    它内部还要限幅、死区、斜率、禁反转，这些保护作用在一个看不见的累加器上就管不住了；而且限幅得先看见"墙"——
+    位置式把 <code>I</code> 和 <code>out</code> 摆在结构体里，饱和判断就是一行比较。</p>
+
+  <h2 id="loops">3. 项目里的四个环</h2>
+  <div class="table-wrap">
+  <table>
+    <tr><th>环</th><th>输入（误差）</th><th>输出</th><th>参数</th><th>有 I？</th><th>为什么</th></tr>
+    <tr>
+      <td><b>航向环</b><br><span class="mono small">s_pid_head</span></td>
+      <td>航向误差 rad</td><td>角速度 rad/s<br><span class="small muted">±3.0 封顶</span></td>
+      <td class="mono small">KP 4.0<br>KD 0.15<br>KI 3.0<br>i_max 0.30</td>
+      <td><b>有</b>，门控</td>
+      <td>只有 P 时直线稳定偏 +1.5°，1m 偏 26mm，D 点擦线。加 I 能消掉；但出弧瞬间误差二三十度，积分会把"转弯"当"模型误差"猛积，回直线必超调。所以只在 <code>|e| &lt; 5°</code> 时允许积。</td>
+    </tr>
+    <tr>
+      <td><b>循线环</b><br><span class="mono small">s_pid_line</span></td>
+      <td>灰度质心偏差 mm</td><td>角速度 rad/s</td>
+      <td class="mono small">KP 0.030<br>KD 0.002<br>KI 0</td>
+      <td><b>无</b></td>
+      <td>质心偏差本身就是"现在偏了多少"的绝对测量。稳态偏说明车真的偏（在弯里），那是<b>参考在变</b>，不是模型误差；加 I 等于跟弯道较劲，出弯必摆头。</td>
+    </tr>
+    <tr>
+      <td><b>左轮速度环</b><br><span class="mono small">s_pid_l</span></td>
+      <td>目标 − 实测<br>mm/s</td><td>PWM %</td>
+      <td class="mono small">KP 0.05<br>KI 0.6<br>i_max 30<br>deadband 2</td>
+      <td><b>有</b></td>
+      <td>电池电压、摩擦、负载、打滑残留全在这个环里。没有 I，电压一掉车速就掉，而且回不来。</td>
+    </tr>
+    <tr>
+      <td><b>右轮速度环</b><br><span class="mono small">s_pid_r</span></td>
+      <td>同上</td><td>PWM %</td>
+      <td class="mono small">同左</td>
+      <td><b>有</b></td>
+      <td>左右各一个环才能各补各的；共用一个就是"平均速度对了，车在画弧"。</td>
+    </tr>
+  </table>
+  </div>
+
+  <div class="note">
+    <b>前馈不在 PID 里，但没有它这套参数根本调不出来</b>
+    实际输出是 <code>pl = sff·目标 + PID(误差)</code>。前馈负责"大概要多少"，PI 只负责"差的那一点"。
+    前馈准了，I 常年是小数值，抗饱和压力也小；前馈不准、硬靠 KI 顶，就会出现"起步慢、到位冲"的经典曲线。
+  </div>
+
+  <div class="code" data-src="s-p2" data-title="board.h · 速度环参数  第 193–197 行"></div>
+  <p class="small muted">航向/循线的默认值同理，见 <code>board.h</code> 第 173~186 行；<code>HEAD_KI</code> 上面那条注释记着实测：只有 P 时稳定偏 +1.5°。</p>
+
+  <h2 id="manual">4. 手册/理论依据</h2>
+  <h3 id="sec2">4.1 连续式怎么落到离散式</h3>
+  <p>积分用矩形累加 <code>∫e dt ≈ Σe_k·dt</code>，微分用后向差分 <code>(e_k − e_{k−1})/dt</code>。
+    够不够用看采样率与对象时间常数之比：电机的机械时间常数约 0.15s，10ms 采样等于每个 τ 有 15 个点，工程上 10 倍以上就算够。</p>
+
+  <h3 id="sec3">4.2 dt 出错会怎样</h3>
+  <div class="table-wrap">
+  <table>
+    <tr><th>情况</th><th>对 I</th><th>对 D</th><th>现象</th></tr>
+    <tr><td>dt 比真实大（被蓝牙打印拖慢）</td><td>每拍积得多，等效 ki 变大</td><td>除数变大，微分变弱</td><td>超调变大、压不住</td></tr>
+    <tr><td>dt 比真实小</td><td>积分变慢，静差消不掉</td><td>微分被放大</td><td>迟钝 + 抖</td></tr>
+    <tr><td>dt = 0（同一毫秒调两次）</td><td>不积</td><td><b>除零 → inf</b></td><td>输出瞬间打满，车猛一顿</td></tr>
+  </table>
+  </div>
+  <p>所以第一行是 <code>if (dt &lt; 1e-4f) dt = 1e-4f;</code>。0.1ms 比真实周期小两个数量级，正常运行永远不触发，只在异常时保命。</p>
+
+  <h3 id="sec4">4.3 为什么 D 必须低通</h3>
+  <p>微分在放大噪声：编码器 10ms 只数到几个脉冲，量化误差就有几十 mm/s，两拍一跳 <code>de/dt</code> 上千，
+    乘 kd 就是百分之几的占空比抖动；抖动变力矩抖动，再被编码器测到，就自激了。代码用一阶 IIR 压它：
+    <code>d += d_lpf·(raw_d − d)</code>，0.5 的意思是"这拍补一半差值"，阶跃响应 1 拍 50%、2 拍 75%。
+    代价是相位滞后，滤得越狠 D 的提前量越少 —— 所以不是越小越好，0.5 是折中。</p>
+
+  <h2 id="math">5. 关键计算</h2>
+  <h3 id="sec5">5.1 速度环：算一遍完整的</h3>
+  <p>目标 400mm/s，实测 350mm/s，dt = 0.01s，kp = 0.05、ki = 0.6（速度环 kd 为 0）。</p>
+  <div class="out" style="margin:12px 0">
+e = 400 - 350 = 50 mm/s
+
+前馈   = 0.075 × 400         = 30.00 %
+P 项   = 0.05  × 50          =  2.50 %
+I 增量 = 0.6   × 50 × 0.01   =  0.30 %   ← 这一拍加进去的量
+I(上拍)= 18.00 %  →  I = 18.30 %
+输出   = 30.00 + 2.50 + 18.30 = 50.80 %
+
+下一拍实测升到 355：
+  e = 45 → P = 2.25，I 增量 = 0.27 → I = 18.57
+  输出 = 30.00 + 2.25 + 18.57 = 50.82 %   ← 误差小了，输出几乎没动，
+                                              积分在"接班"
+  </div>
+  <p><code>0.075</code> 的来历：12V 空载约 1250mm/s @100%，<code>100/1250 = 0.08</code>，取 0.075 是故意保守，
+    留 6% 给 PI 补，这样 I 项永远是小正数，不会长期顶在 <code>i_max</code> 上。</p>
+
+  <h3 id="sec6">5.2 航向环：换个量纲，算法一样</h3>
+  <div class="out" style="margin:12px 0">
+误差 10° = 0.1745 rad，kp = 4.0
+  P 项 = 4.0 × 0.1745 = 0.698 rad/s  ≈ 40°/s
+
+上一拍 11°，这一拍 10°：
+  de/dt = (-1°)/0.01s = -1.745 rad/s
+  D 项 = 0.15 × (-1.745) = -0.262 rad/s
+  out = 0.698 - 0.262 = 0.436 rad/s   ← 误差在减小，D 主动松油门
+
+|e| = 10° > 5°（门控阈值）
+  → ki 置 0，这一拍完全不积，输出只有 PD
+  </div>
+  <p class="small muted">实际 D 用的是低通后的值，不会有 -0.262 这么满；这里按未滤的上限算，只为看数量级和符号。</p>
+
+  <h3 id="sec7">5.3 把公式跑起来：闭环阶跃仿真</h3>
+  <p>不是示意图，是真数值仿真：被控对象一阶惯性 + 两拍纯延迟，<code>v += (u·K − v)/τ·dt</code>，
+    K = 8 mm/s per %，τ = 0.15s，每 10ms 迭代一步，跑 3 秒。改滑块立刻重算整条曲线。</p>
+
+  <div class="card flat">
+    <div class="ctrl">
+      <div class="row"><label>kp</label><input id="kp" type="range" min="0" max="0.3" step="0.005" value="0.05"><span class="val" data-for="kp" data-dec="3"></span></div>
+      <div class="row"><label>ki</label><input id="ki" type="range" min="0" max="5" step="0.1" value="0.6"><span class="val" data-for="ki" data-dec="1"></span></div>
+      <div class="row"><label>kd</label><input id="kd" type="range" min="0" max="0.05" step="0.001" value="0.005"><span class="val" data-for="kd" data-dec="3"></span></div>
+      <div class="row"><label>目标速度</label><input id="tgt" type="range" min="100" max="600" step="10" value="400"><span class="val" data-for="tgt" data-unit=" mm/s"></span></div>
+    </div>
+
+    <div class="fig">
+      <canvas id="stepCv" data-h="280"></canvas>
+      <div class="cap">横轴 0~3 s，纵轴 mm/s。虚线 = 目标，实线 = 实际速度；红色竖线 = 堵转窗口</div>
+    </div>
+
+    <div class="btnrow">
+      <label class="small"><input type="checkbox" id="awOn" checked> 开启抗饱和（关掉能看见 windup）</label>
+      <button class="btn" id="stallBtn">堵转 1 秒</button>
+    </div>
+
+    <div class="out" id="simOut" style="margin-top:10px"></div>
+    <p class="small muted" style="margin-top:8px">仿真把积分限幅放到 200%（项目里速度环是 30%），就是为了让 windup 显形。
+      先点"堵转 1 秒"，再关掉抗饱和、把目标拉到 600，对比松开后的冲高。</p>
+  </div>
+
+  <h2 id="code">6. 代码逐段拆</h2>
+
+  <h3 id="sec8">6.1 初始化：四个环的差别全在这十行</h3>
+  <div class="code" data-src="s-init" data-title="control.c · Control_Init()  第 118–130 行"></div>
+  <div class="steps">
+    <li><b>循线环同一位置传的是 <code>0, 0</code></b>。不是"ki 很小"，而是 <code>i_max = 0</code>，<code>Clamp(i + ki·e·dt, 0)</code> 恒等于 0 —— 积分被从结构上废掉，比"记得别把 ki 调上去"可靠。</li>
+    <li><b><code>d_lpf = 0.5</code> 只给姿态两个环设</b>；速度环 kd 本来就是 0，滤不滤没区别，留默认值 1.0。</li>
+    <li><b><code>out_max</code> 先写 100</b>，运行期每拍被 <code>g_par.pwm_lim</code>（默认 80）覆盖，蓝牙能改。</li>
+    <li><b><code>deadband = 2.0</code> 只给速度环</b>：停车时编码器有 ±1 脉冲抖动，误差 2mm/s 内当 0，否则积分会一直往一边爬。</li>
+  </div>
+  <p class="small muted">配套的 <code>PID_Init</code> 先搬参数、再设默认值、最后调 <code>PID_Reset</code>（pid.c 第 13–26 行），所以 Init 一定包含 Reset。</p>
+
+  <h3 id="sec9">6.2 每拍怎么调：航向环和循线环</h3>
+  <div class="code" data-src="s-call" data-title="control.c · 转向环调用  第 509–522 行"></div>
+  <div class="steps">
+    <li><b>换段时 <code>PID_Reset</code></b>（第 503 行）。上一段的 <code>I</code> 和 <code>prev_e</code> 带着完全不同的物理意义，不清零，换段第一拍就是方向错误的微分冲击，方向盘抖一下。</li>
+    <li><b><code>ki</code> 每拍按门控刷新</b>：<code>|e| &lt; 5°</code> 才给 3.0，否则 0。<b>是冻结不是清零</b> —— <code>i</code> 原地不动，回到小误差立刻接着用；清零的话出弧后从零积分，直线上那段 +1.5° 偏又会回来。</li>
+    <li><b>前馈加在 PID 外面</b>：<code>ArcFF(&amp;g) + PID_Update(...)</code>。前馈给基础角速度，PID 只修残差；纯靠 PID 追弯道永远慢半拍。环外再 <code>Clampf(±3)</code> 兜一次。</li>
+  </div>
+
+  <h3 id="sec10">6.3 速度环：前馈 + PI</h3>
+  <div class="code" data-src="s-spd" data-title="control.c · 速度环调用  第 546–556 行"></div>
+  <p>目标为 0 时直接 <code>PID_Reset</code> 并输出 0，否则积分会顶着"上一秒还想跑"的记忆，松油门后车还窜一下；
+    判断用 <code>&gt; 1.0f</code> 不是 <code>&gt; 0</code>，把差速分配出来的 0.3mm/s 噪声当停车。</p>
+
+  <h3 id="sec11">6.4 PID_Update 逐块拆</h3>
+  <div class="code" data-src="s-upd" data-title="pid.c · PID_Update()  第 28–56 行"></div>
+
+  <div class="steps">
+    <li><b>dt 下限</b>（32 行）。防除零，改的是局部变量，不写回调用者。</li>
+    <li><b>死区</b>（33 行）。抹的是 <b>e</b> 不是 out，所以 P/I/D 同时认为"没误差"：省掉静止时的积分爬升，也让 D 在零点不抖；代价是最后那点静差永远补不掉。</li>
+    <li><b>first 标志</b>（36 行）。第一拍 <code>prev_e</code> 是 0，硬算 <code>(400-0)/0.01 = 40000</code>，乘 kd 直接打满，车会弹射起步。所以第一拍微分强制 0，只走 P 和 I。</li>
+    <li><b>微分低通</b>（37 行）。一阶 IIR，滤的是<b>微分值</b>，状态存在 <code>p-&gt;d</code> 里，跨拍连续。</li>
+    <li><b>先算 i_new（同时做积分限幅）再算 out</b>（41–42 行）。<code>i_new = Clamp(i + ki·e·dt, i_max)</code> 是第一道防线；<code>out</code> 用 <code>i_new</code>，即"假设这拍积分了会是多少" —— 先试探，再决定，这是抗饱和能成立的前提。</li>
+    <li><b>抗饱和</b>（45–48 行）。两个条件同时成立才回滚：输出顶到墙，<b>并且</b>误差还想往同方向推。回滚 = 用旧 <code>p-&gt;i</code> 重算 out，且不提交 <code>i_new</code>。</li>
+    <li><b>最后无条件钳一次</b>（54 行）。回滚分支算出的 out 仍可能超（P、D 也可能很大），然后存进 <code>p-&gt;out</code> 返回。</li>
+  </div>
+
+  <div class="tip">
+    <b>抗饱和为什么是"重算"，不是"清零"或"扣减"</b>
+    <div class="table-wrap" style="margin-top:8px">
+    <table>
+      <tr><th>写法</th><th>饱和时</th><th>退出饱和后</th></tr>
+      <tr><td><code>if (饱和) p-&gt;i = 0;</code></td><td>积分瞬间清零</td><td>输出掉一大截，车像被拽一下</td></tr>
+      <tr><td><code>if (饱和) p-&gt;i -= (out - out_max);</code></td><td>每次饱和都削积分</td><td>等效降低 ki，静差反而消不掉</td></tr>
+      <tr><td><b>本项目</b>：不提交 i_new，用旧 i 重算</td><td>积分<b>原地冻结</b></td><td>行为与没饱和时一致，只是晚了几拍</td></tr>
+    </table>
+    </div>
+    <p style="margin:10px 0 0">"冻结"是唯一<b>只在饱和期间生效、退出后不改变控制器特性</b>的做法。它和第 6.2 节的门控积分是同一个思想：误差大时先别积，回到线性区再积。</p>
+  </div>
+
+  <p>还有一层保险：<code>i_new = Clamp(p-&gt;i + ki·e·dt, p-&gt;i_max)</code>。就算抗饱和写错，积分也顶多涨到 <code>i_max</code>。<b>两道防线都要有</b>：限幅管最坏情况，抗饱和管动态品质。</p>
+
+  <h2 id="write">7. 你自己怎么写</h2>
+  <p>别一上来抄这 56 行。按七步走，每步都有验收现象，调不出来就退回上一步。</p>
+  <div class="steps">
+    <li><b>先只写 P</b>（ki=kd=0），目标给 200mm/s 阶跃。<br><span class="muted">验收：单调上升不摆；稳态一定差一截（kp=0.05 时 400 只到 285）。这步就振，说明 kp 太大或测速有延迟。</span></li>
+    <li><b>加 D 压超调</b>。<br><span class="muted">验收：超调从 30% 降到 10% 以内，上升时间不变。继续加会"嗡"、PWM 出毛刺 —— 噪声被放大，退一档。</span></li>
+    <li><b>加 I 消静差</b>，ki 从 0.1 起。<br><span class="muted">验收：2 秒内静差归零，过程中没有 0.5~1s 周期的低频摆动。有就是 ki 太大（或 dt 传错）。</span></li>
+    <li><b>加抗饱和</b>，目标设到执行器够不着。<br><span class="muted">验收：堵转 2 秒后松开，冲高 &lt; 10%；没有抗饱和时能冲 30% 以上，还要磨很久才回落。</span></li>
+    <li><b>加微分低通</b>，<code>d_lpf</code> 从 1.0 降到 0.5。<br><span class="muted">验收：毛刺变细、超调不变差。如果变差，说明原来的 D 效果主要来自噪声，得重调 kd。</span></li>
+    <li><b>加死区</b>，取 1~2 个测量分辨率。<br><span class="muted">验收：车停住时 PWM 不再缓慢爬升；推一下车仍能立刻响应。</span></li>
+    <li><b>最后调前馈</b>，<code>sff</code> 加到"PI 输出接近 0"。<br><span class="muted">验收：稳态时 I 很小，只有加减速时 PI 才出力；换块电池，PI 输出差异很小。</span></li>
+  </div>
+
+  <h2 id="ex">8. 填空练习</h2>
+  <p>骨架挖了关键行，注释保留。先自己填，再展开对答案。</p>
+  <div class="code" data-src="s-ex" data-title="练习 · pid_ex.c（挖空）"></div>
+  <details>
+    <summary>展开参考答案</summary>
+    <div class="code" data-src="s-ex-ans" data-title="参考答案 · pid.c · PID_Update()  第 28–56 行"></div>
+    <p class="small muted">重点查三处：第一拍 <code>raw_d</code> 是否为 0、回滚分支用的是 <code>p-&gt;i</code> 还是 <code>i_new</code>、<code>p-&gt;i = i_new</code> 是否只在 else 里。</p>
+  </details>
+
+  <h2 id="test">9. 怎么验证它真的对了</h2>
+  <ul class="checks">
+    <li><input type="checkbox" id="p1"><label for="p1">架空给阶跃：速度单调上升，不振荡、不反向</label></li>
+    <li><input type="checkbox" id="p2"><label for="p2">0→90% 目标用时 0.5s 量级，2 秒内稳住</label></li>
+    <li><input type="checkbox" id="p3"><label for="p3">稳态误差 &lt; 目标的 5%（400mm/s 时 &lt; 20mm/s）</label></li>
+    <li><input type="checkbox" id="p4"><label for="p4">用手推歪，松手能自己回正，且不"过冲—再回—再晃"</label></li>
+    <li><input type="checkbox" id="p5"><label for="p5">堵住轮子 2 秒再松开：冲高 &lt; 10%，1 秒内回到目标</label></li>
+    <li><input type="checkbox" id="p6"><label for="p6">换到 10.8V 电池，稳态速度基本不变（I 在补）</label></li>
+  </ul>
+
+  <h2 id="pit">10. 踩过的坑</h2>
+  <div class="table-wrap">
+  <table>
+    <tr><th>现象</th><th>真正的原因</th><th>对策</th></tr>
+    <tr><td>越调越抖</td><td>不是 kp 太大，是测速有延迟，或 dt 写死而实际周期在变</td><td>先量真实周期；确认测速是"每 10ms 增量"而不是滑动平均</td></tr>
+    <tr><td>静差消不掉</td><td>ki 太小 / <code>i_max</code> 把积分钳死 / deadband 把误差抹平</td><td>先把 deadband 设 0 试，再看日志里 I 有没有顶到 i_max</td></tr>
+    <tr><td>堵转后松开猛冲</td><td>积分在饱和期间一直涨，没有抗饱和，或只在外层钳了 out</td><td>用 6.4 的"先算 i_new、饱和就回滚"写法</td></tr>
+    <tr><td>D 一加就嗡</td><td>微分把量化噪声放大，或 kd 直接作用在阶跃目标上</td><td>加 <code>d_lpf</code>；目标侧加加速度限制（<code>ACCEL_MMPS2</code>）</td></tr>
+    <tr><td>换段瞬间方向盘抖</td><td>上一段的 <code>I</code>、<code>prev_e</code> 带进新段</td><td>切换时 <code>PID_Reset</code>（第 503 行）</td></tr>
+    <tr><td>车停了 PWM 还在涨</td><td>误差在 ±1 之间跳，积分单方向累积</td><td>速度环 deadband 2；目标为 0 直接 Reset</td></tr>
+    <tr><td>出弧后直线摆两下</td><td>航向环在大误差阶段积分饱和</td><td>门控积分：<code>|e| &lt; 5°</code> 才积，且冻结不清零</td></tr>
+  </table>
+  </div>
+
+  <div class="note" style="margin-top:18px">
+    <b>这一页最该带走的三句</b>
+    ① 位置式给绝对输出，限幅和抗饱和才有地方落脚；
+    ② 抗饱和的正确姿势是"冻结并重算"，不是清零也不是扣减；
+    ③ 前馈管大头、PI 管残差 —— 调不动时先怀疑前馈，别死磕 ki。
+  </div>
+
+</div>
+</main>
+
+<script type="text/plain" id="s-p2">
+/* 速度环: 每个轮子 前馈 + PI, 输出 PWM 百分比 */
+#define DEF_SPD_KP          0.050f  /* %/(mm/s) */
+#define DEF_SPD_KI          0.60f   /* %/mm */
+#define DEF_SPD_FF          0.075f  /* %/(mm/s): 12V 空载 ~1250mm/s @100% */
+#define SPD_I_MAX           30.0f   /* 积分限幅 % */
+</script>
+
+<script type="text/plain" id="s-init">
+void Control_Init(void)
+{
+    PID_Init(&s_pid_head, DEF_HEAD_KP, HEAD_KI, DEF_HEAD_KD, HEAD_I_MAX, OMEGA_MAX);
+    s_pid_head.d_lpf = 0.5f;
+    PID_Init(&s_pid_line, DEF_LINE_KP, 0, DEF_LINE_KD, 0, OMEGA_MAX);
+    s_pid_line.d_lpf = 0.5f;
+    PID_Init(&s_pid_l, DEF_SPD_KP, DEF_SPD_KI, 0, SPD_I_MAX, 100.0f);
+    PID_Init(&s_pid_r, DEF_SPD_KP, DEF_SPD_KI, 0, SPD_I_MAX, 100.0f);
+    s_pid_l.deadband = 2.0f;            /* 速度误差 < 2mm/s 不积分, 静止不爬 */
+    s_pid_r.deadband = 2.0f;
+    s_last_ms = Sys_Millis();
+    Enter(ST_IDLE);
+}
+</script>
+
+<script type="text/plain" id="s-call">
+    if (s_steer == STEER_HEADING)
+    {
+        s_head_err = g.yaw_ref - ps->yaw;
+        /* 门控积分: 误差大时 ki=0 (积分冻结, 不清零), 回到 5 度以内才继续积 */
+        s_pid_head.ki = (Absf(s_head_err) < HEAD_I_GATE_DEG * 0.01745329f) ? HEAD_KI : 0.0f;
+        s_omega = PID_Update(&s_pid_head, s_head_err, dt);
+        s_head_bad = (Absf(s_head_err) > HEADING_ERR_MAX) ? (uint16_t)(s_head_bad + CONTROL_MS) : 0;
+        if (s_head_bad > 500) { Fault(F_HEADING); return; }
+    }
+    else if (s_steer == STEER_LINE)
+    {
+        s_head_err = 0;
+        s_omega = ArcFF(&g) + PID_Update(&s_pid_line, Gray_Pos(), dt);
+    }
+</script>
+
+<script type="text/plain" id="s-spd">
+    /*---------- 5. 速度环: 前馈 + PI ----------*/
+    s_pid_l.kp = s_pid_r.kp = g_par.skp;
+    s_pid_l.ki = s_pid_r.ki = g_par.ski;
+    s_pid_l.out_max = s_pid_r.out_max = g_par.pwm_lim;
+
+    if (s_tl > 1.0f) pl = g_par.sff * s_tl + PID_Update(&s_pid_l, s_tl - vl_meas, dt);
+    else { PID_Reset(&s_pid_l); pl = 0; }         /* 目标 0 就真给 0, 不让积分顶着 */
+    if (s_tr > 1.0f) pr = g_par.sff * s_tr + PID_Update(&s_pid_r, s_tr - vr_meas, dt);
+    else { PID_Reset(&s_pid_r); pr = 0; }
+
+    Motor_Set(pl, pr);                  /* 电机层再做 限幅/死区/斜率/禁反转 */
+</script>
+
+<script type="text/plain" id="s-upd">
+float PID_Update(PID_t *p, float e, float dt)
+{
+    float raw_d, out, i_new;
+
+    if (dt < 1e-4f) dt = 1e-4f;
+    if (e < p->deadband && e > -p->deadband) e = 0.0f;
+
+    /* 微分: 第一拍没有历史, 不算 (否则起步一个大尖峰) */
+    raw_d = p->first ? 0.0f : (e - p->prev_e) / dt;
+    p->d += p->d_lpf * (raw_d - p->d);
+    p->prev_e = e;
+    p->first = 0;
+
+    i_new = Clamp(p->i + p->ki * e * dt, p->i_max);
+    out = p->kp * e + i_new + p->kd * p->d;
+
+    /* 抗饱和: 饱和并且积分还想往外推 -> 这一拍不积分 */
+    if ((out > p->out_max && e > 0.0f) || (out < -p->out_max && e < 0.0f))
+    {
+        out = p->kp * e + p->i + p->kd * p->d;
+    }
+    else
+    {
+        p->i = i_new;
+    }
+
+    p->out = Clamp(out, p->out_max);
+    return p->out;
+}
+</script>
+
+<script type="text/plain" id="s-ex">
+float PID_Update(PID_t *p, float e, float dt)
+{
+    float raw_d, out, i_new;
+
+    if (dt < ________) dt = ________;              /* dt 下限, 防微分爆掉 */
+    if (e < p->deadband && e > -p->deadband) e = ________;   /* 死区 */
+
+    /* 微分: 第一拍没有历史, 不算 (否则起步一个大尖峰) */
+    raw_d = p->first ? 0.0f : (________ - ________) / dt;
+    p->d += ________ * (raw_d - p->d);             /* 一阶低通 */
+    p->prev_e = e;
+    p->first = ________;
+
+    i_new = Clamp(p->i + ________, p->i_max);
+    out = p->kp * e + ________ + p->kd * p->d;
+
+    /* 抗饱和: 饱和并且积分还想往外推 -> 这一拍不积分 */
+    if ((out > p->out_max && e > 0.0f) || (________________))
+    {
+        out = p->kp * e + ________ + p->kd * p->d;
+    }
+    else
+    {
+        p->i = ________;
+    }
+
+    p->out = Clamp(out, p->out_max);
+    return p->out;
+}
+</script>
+
+<script type="text/plain" id="s-ex-ans">
+float PID_Update(PID_t *p, float e, float dt)
+{
+    float raw_d, out, i_new;
+
+    if (dt < 1e-4f) dt = 1e-4f;
+    if (e < p->deadband && e > -p->deadband) e = 0.0f;
+
+    raw_d = p->first ? 0.0f : (e - p->prev_e) / dt;
+    p->d += p->d_lpf * (raw_d - p->d);
+    p->prev_e = e;
+    p->first = 0;
+
+    i_new = Clamp(p->i + p->ki * e * dt, p->i_max);
+    out = p->kp * e + i_new + p->kd * p->d;
+
+    if ((out > p->out_max && e > 0.0f) || (out < -p->out_max && e < 0.0f))
+    {
+        out = p->kp * e + p->i + p->kd * p->d;      /* 回滚: 用旧积分重算, 不提交 */
+    }
+    else
+    {
+        p->i = i_new;
+    }
+
+    p->out = Clamp(out, p->out_max);
+    return p->out;
+}
+</script>
+
+<script src="assets/app.js"></script>
+<script>
+(function () {
+  var $ = Site.$;
+  var DT = 0.01, NS = 300, K = 8, TAU = 0.15, IMAX = 200, OUT = 100;
+
+  function clamp(v, m) { return v > m ? m : (v < -m ? -m : v); }
+
+  function simulate(o) {
+    var tgt = o.tgt, v = 0, i = 0, d = 0, prevE = 0, first = 1, q = [0, 0];
+    var pts = [[0, 0]], vs = [], peak = 0, tRise = -1, reached = false, flips = 0, lastSign = 0;
+
+    for (var n = 0; n < NS; n++) {
+      var t = n * DT, e = tgt - v;
+      var raw = first ? 0 : (e - prevE) / DT;
+      d += 0.5 * (raw - d);
+      prevE = e; first = 0;
+
+      var iN = clamp(i + o.ki * e * DT, IMAX);
+      var u = o.kp * e + iN + o.kd * d;
+      if (o.aw && ((u > OUT && e > 0) || (u < -OUT && e < 0))) { u = o.kp * e + i + o.kd * d; }
+      else { i = iN; }
+      u = clamp(u, OUT); if (u < 0) u = 0;
+
+      q.push(u);
+      var ud = q.shift();
+      if (o.stall && t >= 1.0 && t < 2.0) { v = 0; }
+      else { v += (ud * K - v) / TAU * DT; }
+      if (v < 0) v = 0;
+
+      if (v > peak) peak = v;
+      if (tRise < 0 && v >= 0.9 * tgt) tRise = t;
+      if (v >= 0.9 * tgt) reached = true;
+      if (reached) {
+        var s = (v - tgt) > 0.01 * tgt ? 1 : ((v - tgt) < -0.01 * tgt ? -1 : lastSign);
+        if (s !== 0 && lastSign !== 0 && s !== lastSign) flips++;
+        if (s !== 0) lastSign = s;
+      }
+      vs.push(v);
+      if (n % 2 === 0) pts.push([t, v]);
+    }
+
+    var sum = 0, mn = 1e9, mx = -1e9, k;
+    for (k = NS - 50; k < NS; k++) sum += vs[k];
+    for (k = NS - 100; k < NS; k++) { if (vs[k] < mn) mn = vs[k]; if (vs[k] > mx) mx = vs[k]; }
+    var ess = sum / 50 - tgt;
+
+    return {
+      os: Math.max(0, (peak - tgt) / tgt * 100),
+      tr: tRise,
+      ess: ess,
+      pp: mx - mn,
+      osc: flips >= 20 || (Math.abs(ess) < 0.05 * tgt && (mx - mn) > 0.05 * tgt),
+      i: i,
+      peak: peak,
+      pts: pts
+    };
+  }
+
+  var plot = null, spec = null, stallOn = false;
+
+  function run() {
+    var o = {
+      kp: +$('#kp').value, ki: +$('#ki').value, kd: +$('#kd').value,
+      tgt: +$('#tgt').value, aw: $('#awOn').checked, stall: stallOn
+    };
+    var r = simulate(o);
+    var ymax = Math.max(r.peak, o.tgt) * 1.15;
+    if (ymax < 150) ymax = 150;
+
+    var series = [
+      { pts: [[0, o.tgt], [3, o.tgt]], color: '#94a3b8', width: 1.5, dash: [6, 5] },
+      { pts: r.pts, color: '#38bdf8', width: 2.2, fill: 'rgba(56,189,248,.16)' }
+    ];
+    var vlines = stallOn ? [{ x: 1, color: '#fb7185' }, { x: 2, color: '#fb7185' }] : [];
+
+    if (!plot) {
+      spec = { xmin: 0, xmax: 3, ymin: 0, ymax: ymax, xlabel: '时间 s', ylabel: 'mm/s',
+               series: series, vlines: vlines };
+      plot = Site.Plot('stepCv', spec);
+    } else {
+      spec.ymax = ymax; spec.series = series; spec.vlines = vlines;
+      plot.draw(spec);
+    }
+
+    var verdict;
+    if (r.ess > 0.05 * o.tgt && r.ess > 20) verdict = '还没回到目标：积分被 windup 顶住了，或者 ki 太小';
+    else if (r.os > 25) verdict = '超调偏大：kd 加一点，或 ki 减一点';
+    else if (r.osc) verdict = '在振荡：先降 kp，再降 ki，最后看 kd 是不是在放大噪声';
+    else if (r.os < 2 && Math.abs(r.ess) < 2) verdict = '这组参数很干净：无超调、无静差';
+    else verdict = '可用：有少量超调，但收敛稳定';
+
+    $('#simOut').innerHTML =
+      '<span class="k">超调量</span> ' + r.os.toFixed(1) + ' %      ' +
+      '<span class="k">上升时间</span> ' + (r.tr < 0 ? '未到达 90%' : r.tr.toFixed(2) + ' s') + '\n' +
+      '<span class="k">稳态误差</span> ' + (r.ess >= 0 ? '+' : '') + r.ess.toFixed(1) + ' mm/s      ' +
+      '<span class="k">振荡</span> ' + (r.osc ? '是（末 1 s 峰峰 ' + r.pp.toFixed(0) + ' mm/s）' : '否') + '\n' +
+      '<span class="k">末段积分 I</span> ' + r.i.toFixed(1) + ' %      ' +
+      '<span class="k">峰值</span> ' + r.peak.toFixed(0) + ' mm/s      ' +
+      '<span class="k">抗饱和</span> ' + (o.aw ? '开' : '关') + '\n' +
+      '<span class="' + (r.os > 25 || r.osc || Math.abs(r.ess) > 0.05 * o.tgt ? 'warn' : 'ok') + '">' + verdict + '</span>';
+  }
+
+  ['kp', 'ki', 'kd', 'tgt'].forEach(function (id) { Site.on(id, run); });
+  document.getElementById('awOn').addEventListener('change', run);
+
+  document.getElementById('stallBtn').addEventListener('click', function () {
+    stallOn = !stallOn;
+    this.textContent = stallOn ? '取消堵转' : '堵转 1 秒';
+    if (stallOn && +$('#tgt').value < 300) {
+      $('#tgt').value = 600;
+      var sp = document.querySelector('[data-for="tgt"]');
+      if (sp) sp.textContent = '600 mm/s';
+    }
+    run();
+  });
+
+  run();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,509 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>架构与分层 · 循迹小车拆解</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="arch">
+<div id="sidebar"></div>
+<button id="mobileBtn">☰</button>
+<div id="toc"></div>
+
+<main id="main">
+<div class="wrap">
+
+  <div class="topbar">
+    <div class="crumb">第一步 · <b>看懂全局</b></div>
+    <div class="spacer"></div>
+    <span class="pill">17 个 .c</span><span class="pill gray">5 层</span><span class="pill gray">单向依赖</span>
+  </div>
+
+  <h1>架构与分层</h1>
+  <p class="muted">先别管某个函数怎么写。搞清楚"东西放在哪一层、谁允许调用谁"，后面读 3800 行代码才不会迷路。</p>
+
+  <h2 id="oneline">一句话架构</h2>
+  <div class="card">
+    <p style="font-size:16px;line-height:1.9;margin:0">
+      一颗 96MHz 的 RISC-V，用 <b>1ms 的硬件节拍</b>把主循环切成"每 10ms 跑一次控制"和"剩下的时间干杂活"；
+      每 10ms 从 <b>3 个传感器</b>取数、算出 <b>2 个轮子</b>该多快、把百分数交给电机层 → 电机层限幅后写进 <b>PWM 寄存器</b>。
+      中间夹着一个<b>路线状态机</b>，它决定这一拍该"看线走"还是"看航向走"。
+    </p>
+  </div>
+
+  <h2 id="layers">五层结构（点方块看细节）</h2>
+  <p class="small muted">从上往下：越靠上越"像人的思考"，越靠下越"像机器"。<b>箭头只能向下</b> —— 下层不许调上层，这是这套代码能改得动的前提。</p>
+
+  <div id="archmap" style="display:grid;gap:10px;margin:18px 0">
+
+    <div class="layer">
+      <span class="lname">L5 应用</span>
+      <span class="node" data-f="main.c">main.c</span>
+      <span class="muted small" style="margin-left:auto">开机顺序 + 主循环</span>
+    </div>
+
+    <div class="layer">
+      <span class="lname">L4 决策</span>
+      <span class="node" data-f="control.c">control.c</span>
+      <span class="node" data-f="track.c">track.c</span>
+      <span class="muted small" style="margin-left:auto">状态机 · 路线 · 转向 · 故障</span>
+    </div>
+
+    <div class="layer">
+      <span class="lname">L3 服务</span>
+      <span class="node" data-f="pid.c">pid.c</span>
+      <span class="node" data-f="params.c">params.c</span>
+      <span class="node" data-f="shell.c">shell.c</span>
+      <span class="node" data-f="ui.c">ui.c</span>
+      <span class="muted small" style="margin-left:auto">算法 · 配置 · 人机</span>
+    </div>
+
+    <div class="layer">
+      <span class="lname">L2 驱动</span>
+      <span class="node" data-f="motor.c">motor.c</span>
+      <span class="node" data-f="encoder.c">encoder.c</span>
+      <span class="node" data-f="gray.c">gray.c</span>
+      <span class="node" data-f="imu.c">imu.c</span>
+      <span class="node" data-f="i2c_soft.c">i2c_soft.c</span>
+      <span class="node" data-f="oled.c">oled.c</span>
+      <span class="node" data-f="bt.c">bt.c</span>
+      <span class="node" data-f="timer.c">timer.c</span>
+      <span class="node" data-f="led.c">led.c</span>
+      <span class="muted small" style="margin-left:auto">一个文件管一个器件</span>
+    </div>
+
+    <div class="layer">
+      <span class="lname">L1 外设</span>
+      <span class="node hw" data-f="TIM1">TIM1 · PWM</span>
+      <span class="node hw" data-f="TIM2">TIM2 · 右编码器</span>
+      <span class="node hw" data-f="TIM3">TIM3 · 左编码器</span>
+      <span class="node hw" data-f="TIM4">TIM4 · 1ms 节拍</span>
+      <span class="node hw" data-f="ADC1">ADC1 · 灰度</span>
+      <span class="node hw" data-f="USART2">USART2 · 蓝牙</span>
+      <span class="node hw" data-f="IWDG">IWDG · 看门狗</span>
+      <span class="node hw" data-f="FLASH">FLASH · 参数</span>
+      <span class="node hw" data-f="GPIO">GPIO</span>
+    </div>
+
+    <div class="layer">
+      <span class="lname">L0 硬件</span>
+      <span class="node hw" data-f="TB6612">TB6612 双 H 桥</span>
+      <span class="node hw" data-f="MG513">MG513×2 + 霍尔编码器</span>
+      <span class="node hw" data-f="灰度">8 路灰度 (74HC4051)</span>
+      <span class="node hw" data-f="MPU6050">MPU6050</span>
+      <span class="node hw" data-f="SSD1306">SSD1306 OLED</span>
+      <span class="node hw" data-f="蓝牙">蓝牙串口</span>
+    </div>
+  </div>
+
+  <div class="card flat" id="detail" style="min-height:150px">
+    <p class="muted small" style="margin:0">↑ 点上面任意一个方块，这里显示它的职责、依赖和关键函数。</p>
+  </div>
+
+  <h2 id="why">为什么要分这么多文件</h2>
+  <p>一个 3700 行的 <code>main.c</code> 也能跑。分成 17 个文件的真正理由只有三条：</p>
+
+  <div class="grid g3">
+    <div class="card flat" style="margin:0">
+      <span class="pill">理由 1</span>
+      <h3 style="margin-top:8px" id="sec1">改硬件不动逻辑</h3>
+      <p class="small">换电机驱动芯片、换 OLED 尺寸、编码器接反了方向 —— 只需要改对应的那个 <code>.c</code>。<code>control.c</code> 里一个字节都不用动，因为它只认"百分比"和"mm/s"。</p>
+    </div>
+    <div class="card flat" style="margin:0">
+      <span class="pill">理由 2</span>
+      <h3 style="margin-top:8px" id="sec2">能单独测试</h3>
+      <p class="small"><code>gray.c</code> 不知道车的存在，你可以写个 10 行的小 main 只跑它，串口打印 8 路 raw 值。<b>能单独测的模块才敢改。</b></p>
+    </div>
+    <div class="card flat" style="margin:0">
+      <span class="pill">理由 3</span>
+      <h3 style="margin-top:8px" id="sec3">出问题能定位</h3>
+      <p class="small">车不直 → 航向环；进不了弧 → 路线层；轮子不转 → 驱动层。<b>模块边界就是排障边界。</b>代码全塞一起时，一个"车抖"要翻 3000 行。</p>
+    </div>
+  </div>
+
+  <h2 id="deps">依赖关系表</h2>
+  <p class="small muted">"依赖"= <code>#include</code> 了对方并且调用了它的函数。"被依赖"= 谁在用我。看这张表能发现一条铁律：<b>没有任何一层反过来依赖它的上层</b>。</p>
+  <div class="table-wrap">
+  <table>
+    <tr><th>文件</th><th>行数</th><th>依赖（它调用谁）</th><th>被谁调用</th><th>它不知道的事</th></tr>
+    <tr><td><code>main.c</code></td><td>123</td><td>几乎全部</td><td>—</td><td>具体的控制算法</td></tr>
+    <tr><td><code>control.c</code></td><td>771</td><td>track, pid, motor, encoder, gray, imu, led, bt, ui</td><td>main</td><td>寄存器怎么配、I2C 怎么发</td></tr>
+    <tr><td><code>track.c</code></td><td>398</td><td>params, imu, gray</td><td>control, shell, ui</td><td>PWM、速度环</td></tr>
+    <tr><td><code>pid.c</code></td><td>56</td><td>无</td><td>control</td><td>它算的"误差"是角度还是毫米</td></tr>
+    <tr><td><code>params.c</code></td><td>226</td><td>无（只碰结构体）</td><td>几乎全部</td><td>每个参数被谁用</td></tr>
+    <tr><td><code>motor.c</code></td><td>222</td><td>params</td><td>control, shell, timer, it</td><td>目标速度从哪来</td></tr>
+    <tr><td><code>encoder.c</code></td><td>93</td><td>params</td><td>control, shell</td><td>车往哪走</td></tr>
+    <tr><td><code>gray.c</code></td><td>216</td><td>params, timer, bt</td><td>control, track, ui, shell</td><td>线在哪、该往哪转</td></tr>
+    <tr><td><code>imu.c</code></td><td>148</td><td>i2c_soft, params</td><td>control, track, shell, ui</td><td>航向用来干什么</td></tr>
+    <tr><td><code>i2c_soft.c</code></td><td>105</td><td>无</td><td>imu, oled</td><td>接的是什么器件</td></tr>
+    <tr><td><code>oled.c</code></td><td>242</td><td>i2c_soft</td><td>ui</td><td>要显示什么</td></tr>
+    <tr><td><code>ui.c</code></td><td>228</td><td>oled, control, track, gray, imu, motor</td><td>main, control</td><td>I2C 时序</td></tr>
+    <tr><td><code>bt.c</code></td><td>141</td><td>无</td><td>shell, gray, control</td><td>发的是什么内容</td></tr>
+    <tr><td><code>shell.c</code></td><td>525</td><td>bt, params, control, timer, gray, imu, encoder, motor, track</td><td>main</td><td>控制怎么实现</td></tr>
+    <tr><td><code>timer.c</code></td><td>114</td><td>motor</td><td>main, 全部</td><td>谁在用它计时</td></tr>
+    <tr><td><code>led.c</code></td><td>115</td><td>timer</td><td>main, control</td><td>为什么亮</td></tr>
+    <tr><td><code>ch32v20x_it.c</code></td><td>39</td><td>motor</td><td>硬件异常</td><td>—</td></tr>
+  </table>
+  </div>
+
+  <div class="note">
+    <b>唯一允许的"横向调用"是 control.c → track.c 和 control.c → pid.c</b>
+    因为决策层必须编排这两个东西。除此外同层之间基本不互相调用：<code>gray.c</code> 不会去调 <code>motor.c</code>，
+    <code>encoder.c</code> 不会去问 <code>imu.c</code>。要协作，就把数据交给上层，让上层去组合。
+  </div>
+
+  <h2 id="flow">一次控制的数据流</h2>
+  <p>每个 10ms 周期，数据从最下面（传感器）流到最上面（PWM 寄存器），中间要过 6 道手：</p>
+
+  <div class="fig">
+    <canvas id="flowCv" data-h="330"></canvas>
+    <div class="cap">灰线 = 数据流（向上汇集）；青线 = 控制流（向下下达）</div>
+  </div>
+
+  <div class="flow" style="margin-top:6px">
+    <span class="b">Encoder_Update</span><i>→</i>
+    <span class="b">Gray_Update</span><i>→</i>
+    <span class="b">Imu_ReadRate</span><i>→</i>
+    <span class="b">Pose_Update</span><i>→</i>
+    <span class="b">Track_Step</span><i>→</i>
+    <span class="b">PID</span><i>→</i>
+    <span class="b">差速分配</span><i>→</i>
+    <span class="b">Motor_Set</span><i>→</i>
+    <span class="b">TIM1-&gt;CH1CVR</span>
+  </div>
+
+  <div class="card">
+    <h3 id="flowdetail" style="margin-top:0">这 6 道手分别在干什么</h3>
+    <div class="steps">
+      <li><b>采样（driver 层）</b> —— 编码器差分出位移、灰度采一帧 8 路、陀螺读一次角速度。三个都是"把物理量变成数字"，出错要在这里发现。</li>
+      <li><b>融合（control 层）</b> —— 航向优先用陀螺，陀螺挂了退回编码器差速；位移用编码器左右平均；然后 <code>Pose_Update</code> 把位移和转角积分成 (x, y, yaw)。</li>
+      <li><b>决策（track 层）</b> —— 路线状态机看当前是直线段还是弧段，算出三件事：用什么转向方式、目标航向/目标速度、本拍是否到点。</li>
+      <li><b>转向（control + pid）</b> —— 直线段用航向 PD（输入角度误差）；弧段用循线 PD + 曲率前馈（输入横向偏差 mm）。输出统一是角速度 ω rad/s。</li>
+      <li><b>分配（control）</b> —— <code>vl = v + ω·W/2</code>、<code>vr = v − ω·W/2</code>，再钳掉负值，保证题目"只前进"。</li>
+      <li><b>执行（control + motor）</b> —— 每轮一个速度 PI（前馈 + 反馈）得到 PWM%，交给 <code>Motor_Set</code> 做限幅/死区/斜率，最后写 CCR。</li>
+    </div>
+  </div>
+
+  <h2 id="time">三条时间轴</h2>
+  <p>嵌入式系统里"什么时候干"比"干什么"更容易搞错。这套代码里同时跑着四种时间尺度：</p>
+
+  <div class="table-wrap">
+  <table>
+    <tr><th>时间尺度</th><th>在哪运行</th><th>干什么</th><th>误差要求</th></tr>
+    <tr><td>1ms 硬件节拍</td><td>TIM4 更新中断</td><td><code>s_ms++</code>、每 10 拍置控制标志、心跳检查</td><td>必须准时（这是全系统的时间基准）</td></tr>
+    <tr><td>10ms 控制周期</td><td>主循环，<code>Sys_TakeCtrlFlag()</code> 为真时</td><td>按键扫描 + <code>Control_Step()</code></td><td>抖动 &lt; 1ms，超过 60ms 心跳保护会硬关电机</td></tr>
+    <tr><td>空闲时间</td><td>主循环 else 分支</td><td>蓝牙命令解析、OLED 推一页、LED 灯效、喂狗</td><td>不要求准时，但每个都得足够快（OLED 一页约 2ms）</td></tr>
+    <tr><td>事件驱动</td><td>USART2 / TIM4 / HardFault 中断</td><td>收一个字节入环形缓冲、异常时断电</td><td>越短越好，中断里不做解析</td></tr>
+  </table>
+  </div>
+
+  <div class="warn">
+    <b>为什么控制不放在定时器中断里</b>
+    1ms 中断里只置标志，10ms 的控制在主循环跑 —— 这样控制代码可以随便长（几百行、几十个浮点运算），不会撑爆 1ms 的预算；
+    而且主循环里可以放心调用 <code>BT_Puts</code>、Flash 之类不能从中断里碰的东西。
+    代价是控制周期会有几毫秒抖动，所以 <code>Control_Step</code> 里用<b>实测 dt</b>（<code>now - s_last_ms</code>）而不是假设 10ms，并且限幅在 1~50ms。
+  </div>
+
+  <h2 id="config">三个"真相源"</h2>
+  <p>读代码时最容易晕的是"这个数字哪来的"。其实只有三个来源：</p>
+  <div class="grid g3">
+    <div class="card flat" style="margin:0">
+      <span class="pill warn">编译期</span>
+      <h3 style="margin-top:8px" id="sec4">board.h 的宏</h3>
+      <p class="small">引脚、机械常数、所有默认参数。<b>改接线只改这里</b>。<code>CPR=1560</code>、<code>TRACK_W_MM=112.5</code>、<code>GYRO_DIR=-1</code> 都是实测后写死的。</p>
+    </div>
+    <div class="card flat" style="margin:0">
+      <span class="pill">运行期</span>
+      <h3 style="margin-top:8px" id="sec5">g_par 结构体</h3>
+      <p class="small">29 个可调参数，蓝牙能改、能存 Flash。<code>board.h</code> 的宏是它的默认值，<code>Params_Default()</code> 负责灌进去。</p>
+    </div>
+    <div class="card flat" style="margin:0">
+      <span class="pill bad">状态</span>
+      <h3 style="margin-top:8px" id="sec6">各文件的 static 变量</h3>
+      <p class="small">当前状态机、位姿、PID 积分项……只在本文件可见，通过 <code>Xxx_Get()</code> 暴露。这样谁改了状态一目了然。</p>
+    </div>
+  </div>
+
+  <h2 id="pattern">模块的三种"标准长相"</h2>
+  <p>17 个文件里有 14 个长成同一个样子。认出这个模式，你就能 5 分钟看懂任何一个新模块：</p>
+  <div class="code" data-src="s-pattern" data-title="所有驱动模块的共同骨架"></div>
+
+  <div class="table-wrap">
+  <table>
+    <tr><th>模式</th><th>典型文件</th><th>说明</th></tr>
+    <tr><td>驱动型</td><td>motor / encoder / gray / imu / oled / bt</td><td><code>Init()</code> 配硬件 → <code>Update()</code> 取数 → <code>GetXxx()</code> 给上层读</td></tr>
+    <tr><td>算法型</td><td>pid / track</td><td>没有 <code>Init</code> 也不需要硬件，纯输入输出，最好测</td></tr>
+    <tr><td>服务型</td><td>params / shell / ui / led / timer</td><td>提供能力给别人用，自己不主动做事（<code>Task()</code> 由主循环调）</td></tr>
+    <tr><td>编排型</td><td>control / main</td><td>唯一知道"顺序"的地方</td></tr>
+  </table>
+  </div>
+
+  <h2 id="howtoread">建议的读代码顺序</h2>
+  <div class="steps">
+    <li><b>先读两个头文件</b>：<code>board.h</code>（知道有哪些引脚和参数）和 <code>control.h</code>（那张 ASCII 数据流图就是全项目的地图）。</li>
+    <li><b>再读 main.c 的 120 行</b>。它是唯一能看到全局的地方，初始化顺序里每一行注释都在解释"为什么这个位置"。</li>
+    <li><b>然后 control.c 的 Control_Step()</b>。跳过 700 行里的 SPIN/MT 测试代码，只看状态机分发的 switch，找到 <code>ST_RUN → RunStep()</code>。</li>
+    <li><b>把 RunStep() 的 6 段和 <a href="#flow">上面的数据流</a>对上</b>。对上了，整套代码的逻辑就通了。</li>
+    <li><b>最后才钻单个模块</b>（电机、灰度、编码器……）。这时候你已经知道"它为什么存在"，读起来完全是两回事。</li>
+  </div>
+
+  <div class="tip">
+    <b>一个自检问题</b>
+    合上电脑，能不能说出"车在弧上丢线了，接下来 500ms 里会发生什么、涉及哪三个文件"？
+    答出来说明架构真的通了；答不出来就回去看 <a href="m-track.html">赛道几何</a> 的丢线处理和 <a href="m-control.html">控制主循环</a> 的故障分支。
+  </div>
+
+  <div class="card flat">
+    <h3 style="margin-top:0" id="sec7">下一步</h3>
+    <p class="small">架构是静态的。下一节 <a href="boot.html">上电流程与主循环</a> 看它在时间上怎么跑起来 —— 从复位向量到第一个 10ms 周期。</p>
+  </div>
+
+</div>
+</main>
+
+<script type="text/plain" id="s-pattern">
+/* ---- 所有驱动模块都长这样 ---- */
+
+/* 1. 本文件私有的状态（static = 别的地方看不见，也就改不了） */
+static uint16_t s_raw[8];
+static float    s_value = 0.0f;
+static uint8_t  s_ok = 0;
+
+/* 2. Init：只做一次，配硬件。失败要能被上层知道 */
+void Xxx_Init(void)
+{
+    /* 开时钟 -> 配引脚 -> 配外设 -> 使能 */
+    s_ok = Probe();                 /* 探测器件在不在 */
+}
+
+/* 3. Update：周期性取数，做单位换算和滤波。不返回值就被动，返回 0 表示这次失败 */
+uint8_t Xxx_Update(void)
+{
+    if (!s_ok) return 0;
+    /* 读寄存器 / 读计数器 / 读 ADC -> 换算成物理量 -> 滤波 */
+    return 1;
+}
+
+/* 4. Get：上层唯一能读到内部状态的方式。const 只读，不改 */
+float   Xxx_GetValue(void) { return s_value; }
+uint8_t Xxx_Ok(void)       { return s_ok; }
+</script>
+
+<script src="assets/app.js"></script>
+<script>
+(function () {
+  var $ = Site.$, esc = Site.esc;
+
+  var INFO = {
+    "main.c": { layer: "L5 应用层", role: "开机顺序编排 + 主循环。全项目唯一知道所有模块的地方。",
+      lines: 123, deps: ["全部"], key: ["main()", "HandleKeys()", "Banner()"],
+      note: "它自己不含任何算法。初始化顺序是刻意的：电机最先（防止上电窜车），Flash 参数在电机之后（先给一份安全默认值）。" },
+    "control.c": { layer: "L4 决策层", role: "8 个状态的状态机、每 10ms 一拍的控制流水线、故障检测与处理。",
+      lines: 771, deps: ["track.c", "pid.c", "motor.c", "encoder.c", "gray.c", "imu.c", "led.c", "bt.c", "ui.c"],
+      key: ["Control_Step()", "RunStep()", "Fault()", "Control_Start/Stop()", "Control_SpinCal()"],
+      note: "全项目最长的文件。700 多行里有 200 行是调试用的 SPIN 测轮距和 MT 电机测试，跑题时可以先跳过。" },
+    "track.c": { layer: "L4 决策层", role: "把赛道抽象成若干段直线+圆弧，维护位姿和到点判断，输出\"这一拍该怎么走\"。",
+      lines: 398, deps: ["params.c", "imu.c", "gray.c"],
+      key: ["Track_Begin()", "Track_Step()", "Pose_Update()", "AddLine()/AddArc()"],
+      note: "它不知道 PWM 是什么，只输出 Guide_t：转向方式 + 目标速度 + 前馈 + 是否到点。几何常数全来自 g_par。" },
+    "pid.c": { layer: "L3 服务层", role: "通用位置式 PID，带积分限幅、抗饱和、微分低通、输入死区。",
+      lines: 56, deps: ["无"], key: ["PID_Init()", "PID_Update()", "PID_Reset()"],
+      note: "56 行，但被用了 4 次（航向/循线/左轮/右轮）。因为不知道输入是角度还是毫米，所以增益全部由调用方传入。" },
+    "params.c": { layer: "L3 服务层", role: "29 个可调参数的默认值、范围表、蓝牙读写、Flash 掉电保存。",
+      lines: 226, deps: ["无"], key: ["Params_Default()", "Params_Load()", "Params_Save()", "s_tab[]"],
+      note: "表驱动：加一个参数只需要在 s_tab 里加一行 + 在结构体里加一个字段，其它代码一行不用改。" },
+    "shell.c": { layer: "L3 服务层", role: "蓝牙命令行：解析 \"名字:值\"、执行命令、回传遥测帧。",
+      lines: 525, deps: ["bt.c", "params.c", "control.c", "track.c", "gray.c", "imu.c", "encoder.c"],
+      key: ["Shell_Task()", "Exec()", "Telemetry()", "ListParams()"],
+      note: "它是调试期最重要的文件。所有现场调参都靠它，所以它对\"缓冲区会不会满\"特别小心。" },
+    "ui.c": { layer: "L3 服务层", role: "OLED 两页界面（主屏/调试屏）、反色提示、100ms 刷新节拍。",
+      lines: 228, deps: ["oled.c", "control.c", "track.c", "gray.c", "imu.c", "motor.c"],
+      key: ["UI_Task()", "DrawMain()", "DrawDebug()", "DrawTire()"],
+      note: "题目第 5 项就是它：显示队名 + 左右轮速度 + 可调速。" },
+    "motor.c": { layer: "L2 驱动层", role: "TB6612 控制 + TIM1 PWM。最后一道防烧线：限幅/死区/斜率/禁反转/硬关断。",
+      lines: 222, deps: ["params.c"], key: ["Motor_Init()", "Motor_Set()", "Shape()", "Apply()", "Motor_Brake()", "Motor_HardOff()"],
+      note: "输入是百分比，因此完全不认识 PID。换驱动芯片只改这个文件。" },
+    "encoder.c": { layer: "L2 驱动层", role: "TIM2/TIM3 编码器模式读正交脉冲，差分出位移和速度。",
+      lines: 93, deps: ["params.c"], key: ["Encoder_Init()", "Encoder_Update()", "Encoder_GetVL/VR()"],
+      note: "只做\"多少毫米、多快\"。它不知道车要去哪，所以测速的滤波系数在这里定。" },
+    "gray.c": { layer: "L2 驱动层", role: "74HC4051 分时选通 8 路 + ADC 采样 + 归一化 + 质心定位 + 边沿检测 + 校准。",
+      lines: 216, deps: ["params.c", "timer.c", "bt.c"], key: ["Gray_Update()", "Gray_Pos()", "Gray_EdgeHit()", "Gray_CalEnd()"],
+      note: "全项目唯一直接操作 ADC 的文件。它输出\"线在车中心左边还是右边多少毫米\"。" },
+    "imu.c": { layer: "L2 驱动层", role: "MPU6050 初始化、读 Z 轴角速度、零偏标定、掉线检测。",
+      lines: 148, deps: ["i2c_soft.c", "params.c"], key: ["Imu_Init()", "Imu_ReadRate()", "Imu_BiasBegin/Feed/End()"],
+      note: "挂了也不影响运行：Imu_Ok() 返回 0，control.c 自动改用编码器算航向。" },
+    "i2c_soft.c": { layer: "L2 驱动层", role: "软件 I2C 位操作。一份实现，OLED 和 MPU6050 各一组引脚。",
+      lines: 105, deps: ["无"], key: ["SI2C_Start/Stop/Write/Read()", "SI2C_Probe()", "SI2C_Init()"],
+      note: "全部等待都是固定拍数，没有 while 死等 —— 器件掉线不能卡死主循环。" },
+    "oled.c": { layer: "L2 驱动层", role: "SSD1306 命令/数据、1KB 显存、画点/线/圆/矩形/字符串、脏页推送。",
+      lines: 242, deps: ["i2c_soft.c"], key: ["OLED_Init()", "OLED_Str()", "OLED_Task()", "SendPage()"],
+      note: "绘图只写内存，真正发 I2C 由 OLED_Task 每次推一页，避免主循环卡 8ms。" },
+    "bt.c": { layer: "L2 驱动层", role: "USART2 中断收发、128/512 字节环形缓冲、PUTS/PUTINT/PUTFLOAT 格式化。",
+      lines: 141, deps: ["无"], key: ["BT_Init()", "BT_GetChar()", "BT_Puts()", "BT_TxFree()"],
+      note: "中断里只搬字节；解析在主循环。BT_TxFree() 是防止 9600 波特率被塞爆的流控口。" },
+    "timer.c": { layer: "L2 驱动层", role: "TIM4 1ms 节拍、Sys_Millis/Sys_DelayUs、控制标志、心跳保护、IWDG。",
+      lines: 114, deps: ["motor.c"], key: ["Sys_Init()", "Sys_Millis()", "Sys_TakeCtrlFlag()", "Sys_Heartbeat()"],
+      note: "整个系统的时间原点。心跳保护是最后一道人身安全防线：主循环卡死 60ms 就硬关电机。" },
+    "led.c": { layer: "L2 驱动层", role: "LED 灯效状态机（7 种事件）+ 4 个按键的消抖与长短按识别。",
+      lines: 115, deps: ["timer.c"], key: ["Led_Task()", "Led_Event()", "Key_Scan()", "Key_Get()"],
+      note: "没有蜂鸣器，所以这颗 LED 承担全部\"声光提示\"，还能当故障指示。" },
+    "ch32v20x_it.c": { layer: "L1 之上", role: "NMI / HardFault 处理：先断电机再复位。",
+      lines: 39, deps: ["motor.c"], key: ["NMI_Handler()", "HardFault_Handler()"],
+      note: "32 行代码，但它是\"程序跑飞时车不要冲出去\"的保险。" },
+
+    "TIM1": { layer: "外设", role: "高级控制定时器，产生两路 20kHz PWM 给 TB6612 的 PWMA/PWMB。",
+      lines: 0, deps: ["GPIOA PA8/PA9"], key: ["PSC=0", "ARR=4799", "CH1CVR/CH2CVR", "BDTR.MOE"],
+      note: "高级定时器必须显式开主输出 MOE，否则配得再对也没有波形 —— 新手最常见的坑。" },
+    "TIM2": { layer: "外设", role: "编码器模式，解右轮 PA0/PA1 的正交脉冲，硬件自动加减计数。",
+      lines: 0, deps: ["GPIOA PA0/PA1"], key: ["SMCFGR 编码器模式", "CNT", "IC 滤波"],
+      note: "比用外部中断数脉冲省 100% 的 CPU，而且不怕漏脉冲。" },
+    "TIM3": { layer: "外设", role: "编码器模式，解左轮 PA6/PA7。和 TIM2 完全对称。",
+      lines: 0, deps: ["GPIOA PA6/PA7"], key: ["SMCFGR", "CNT"], note: "左右各用一个定时器，代码里 InitOne() 复用同一段配置。" },
+    "TIM4": { layer: "外设", role: "1MHz 计数、1ms 更新中断，是整个系统的时间基准。",
+      lines: 0, deps: ["APB1"], key: ["PSC=95", "ARR=999", "更新中断"],
+      note: "注意 APB1 二分频后定时器时钟是 PCLK1×2，代码里专门判断了这一点。" },
+    "ADC1": { layer: "外设", role: "单通道（PA5/通道 5）12 位采样，配合外部 74HC4051 分时读 8 路灰度。",
+      lines: 0, deps: ["GPIOA PA5"], key: ["采样 239.5 周期", "ADCCLK=12MHz", "校准"],
+      note: "源阻抗高必须拉长采样时间，否则读数会偏低且跳。" },
+    "USART2": { layer: "外设", role: "9600 8N1，接蓝牙模块，用于调参和遥测。",
+      lines: 0, deps: ["GPIOA PA2/PA3"], key: ["RXNE 中断", "TXE 中断", "BRR"],
+      note: "9600 是刻意选的：蓝牙模块默认值，且慢到不容易被电机干扰打断。" },
+    "IWDG": { layer: "外设", role: "独立看门狗，约 1s 超时。主循环卡死 -> 复位。",
+      lines: 0, deps: ["LSI 40kHz"], key: ["预分频 64", "重装 625"],
+      note: "独立时钟源，主频跑飞了它照样有效。" },
+    "FLASH": { layer: "外设", role: "最后 4KB 页存 29 个参数，掉电不丢。",
+      lines: 0, deps: ["—"], key: ["0x0800F000", "ErasePage", "ProgramWord"],
+      note: "CH32V203 擦除后不是 0xFF 而是 0xE339 花样，所以必须靠 magic+version+checksum 判有效。" },
+    "GPIO": { layer: "外设", role: "所有引脚的模式与电平控制。项目中大量用 BSHR/BCR 而不是库函数。",
+      lines: 0, deps: ["—"], key: ["CFGLR/CFGHR", "BSHR", "BCR", "INDR"],
+      note: "BSHR 一次写 16 位（低半置位、高半清零），gray.c 用它同时切 3 根地址线，避免中间态。" },
+
+    "TB6612": { layer: "硬件", role: "双 H 桥驱动，持续 1.2A / 峰值 3.2A。STBY 高使能，IN1=IN2=1 时短路制动。",
+      lines: 0, deps: ["12V 电池"], key: ["PWMA/PWMB", "AIN1/2", "BIN1/2", "STBY"], note: "MG513 堵转 3.2A，所以代码里所有限幅都在保护它。" },
+    "MG513": { layer: "硬件", role: "12V 直流减速电机，30:1 减速箱，尾部霍尔编码器 13 线。",
+      lines: 0, deps: ["TB6612"], key: ["CPR = 13×4×30 = 1560", "轮径 65mm"], note: "轮径和 CPR 决定了里程准不准，这两个数是整套控制的地基。" },
+    "灰度": { layer: "硬件", role: "感为 8 路灰度（74HC4051 纯模拟版），白底 1.0V / 黑线 0.01V。",
+      lines: 0, deps: ["ADC1", "PB3/PB4/PB5"], key: ["AD0/AD1/AD2 选通", "OUT→PA5 需飞线"], note: "网表里 OUT 没接到 MCU，必须从 H3.3 飞一根线到 PA5。" },
+    "MPU6050": { layer: "硬件", role: "六轴 IMU，本项目只用 Z 轴陀螺（±500dps，65.5 LSB/dps）。",
+      lines: 0, deps: ["软件 I2C"], key: ["0x6B PWR_MGMT_1", "0x1A DLPF", "0x1B GYRO_CONFIG"], note: "直线段全靠它保持航向，零偏标定必须静止 1 秒。" },
+    "SSD1306": { layer: "硬件", role: "0.96 寸 128×64 单色 OLED，I2C 接口，页寻址。",
+      lines: 0, deps: ["软件 I2C"], key: ["命令 0x00 / 数据 0x40", "8 页 × 128 列"], note: "整屏 1KB 显存，一次全推要 60ms，所以按页分 8 次推。" },
+    "蓝牙": { layer: "硬件", role: "串口透传模块，9600 8N1，接 PA2/PA3（TX/RX 交叉）。",
+      lines: 0, deps: ["USART2"], key: ["9600 8N1"], note: "正式比赛不用它，只用按键；调参时才插。" }
+  };
+
+  var detail = $("#detail");
+  function show(id) {
+    var d = INFO[id];
+    if (!d) return;
+    Site.$$("#archmap .node").forEach(function (n) {
+      n.classList.toggle("on", n.getAttribute("data-f") === id);
+    });
+    var isFile = /\.c$/.test(id);
+    var src = isFile ? "24循迹小车/User/" + (["main.c", "ch32v20x_it.c", "system_ch32v20x.c"].indexOf(id) >= 0 ? "" : "Hardware/") + id : null;
+    var h = '<div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin-bottom:6px">' +
+      '<h3 style="margin:0">' + esc(id) + "</h3>" +
+      '<span class="pill">' + esc(d.layer) + "</span>" +
+      (d.lines ? '<span class="tag">' + d.lines + " 行</span>" : "") + "</div>" +
+      '<p style="margin:6px 0">' + esc(d.role) + "</p>" +
+      '<div class="kv"><dt>依赖</dt><dd>' + d.deps.map(function (x) { return "<code>" + esc(x) + "</code>"; }).join(" · ") + "</dd></div>" +
+      '<div class="kv"><dt>关键函数/寄存器</dt><dd>' + d.key.map(function (x) { return "<code>" + esc(x) + "</code>"; }).join(" · ") + "</dd></div>" +
+      '<div class="note" style="margin-bottom:0"><b>注意</b>' + esc(d.note) + "</div>" +
+      (src ? '<p class="small muted" style="margin:10px 0 0">源文件：<code>../' + src + "</code></p>" : "");
+    detail.innerHTML = h;
+  }
+
+  Site.$$("#archmap .node").forEach(function (n) {
+    n.addEventListener("click", function () { show(n.getAttribute("data-f")); });
+  });
+  show("control.c");
+
+  /* ---------- 数据流图 ---------- */
+  (function drawFlow() {
+    var cv = document.getElementById("flowCv");
+    if (!cv) return;
+    var ctx = cv.getContext("2d");
+    function render() {
+      var dpr = window.devicePixelRatio || 1;
+      var W = cv.clientWidth, H = +cv.getAttribute("data-h") || 330;
+      cv.width = W * dpr; cv.height = H * dpr; cv.style.height = H + "px";
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, W, H);
+
+      var rows = [
+        { y: 34, label: "决策", items: ["Track_Step()  →  Guide_t"] },
+        { y: 104, label: "融合", items: ["Pose_Update()", "航向选择"] },
+        { y: 174, label: "转向", items: ["航向 PD", "循线 PD"] },
+        { y: 244, label: "分配", items: ["vl = v + ωW/2", "vr = v − ωW/2"] },
+        { y: 300, label: "执行", items: ["速度 PI ×2", "Motor_Set()"] }
+      ];
+      var leftW = 54;
+      var colX = [leftW + 120, leftW + 380];
+      ctx.font = "11px Consolas,monospace";
+
+      // 左侧传感器柱
+      var sensors = ["编码器\ndl, dr", "灰度\nb[8], pos", "陀螺\nω rad/s"];
+      sensors.forEach(function (s, i) {
+        var y = 60 + i * 78;
+        ctx.fillStyle = "#16202d"; roundRect(ctx, 8, y, 96, 46, 8); ctx.fill();
+        ctx.strokeStyle = "#2f3d55"; ctx.stroke();
+        ctx.fillStyle = "#9fb0c8"; ctx.textAlign = "center";
+        s.split("\n").forEach(function (t, j) { ctx.fillText(t, 56, y + 19 + j * 14); });
+        // 向上箭头到融合层
+        ctx.strokeStyle = "rgba(56,189,248,.35)"; ctx.setLineDash([3, 3]);
+        ctx.beginPath(); ctx.moveTo(104, y + 23); ctx.lineTo(colX[0] - 62, y + 23); ctx.stroke();
+        ctx.setLineDash([]);
+      });
+
+      rows.forEach(function (r) {
+        // 层标签
+        ctx.fillStyle = "#6c7f9a"; ctx.textAlign = "right"; ctx.textBaseline = "middle";
+        ctx.fillText(r.label, leftW - 8, r.y + 16);
+        r.items.forEach(function (t, i) {
+          var x = leftW + i * 250;
+          var w = 226;
+          ctx.fillStyle = "#141c28"; roundRect(ctx, x, r.y, w, 34, 7); ctx.fill();
+          ctx.strokeStyle = r.y >= 244 ? "#3a5a7a" : "#2f3d55"; ctx.stroke();
+          ctx.fillStyle = "#cfe0f5"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+          ctx.fillText(t, x + w / 2, r.y + 17);
+        });
+      });
+
+      // 控制流箭头（向下）
+      drawArrow(ctx, colX[0] + 110, 68, colX[0] + 110, 172, "rgba(56,189,248,.85)");
+      drawArrow(ctx, colX[0] + 110, 208, colX[0] + 110, 242, "rgba(56,189,248,.85)");
+      drawArrow(ctx, colX[0] + 110, 278, colX[0] + 110, 298, "rgba(56,189,248,.85)");
+      drawArrow(ctx, colX[0] + 160, 104, colX[0] + 160, 34, "rgba(129,140,248,.7)");
+      drawArrow(ctx, colX[0] + 60, 174, colX[0] + 60, 104, "rgba(129,140,248,.7)");
+
+      ctx.fillStyle = "#5d7189"; ctx.font = "10.5px Consolas,monospace";
+      ctx.textAlign = "left"; ctx.textBaseline = "top";
+      ctx.fillText("← 数据向上汇集", 120, H - 16);
+      ctx.fillStyle = "#38bdf8";
+      ctx.fillText("← 控制向下下达", 250, H - 16);
+    }
+    function roundRect(c, x, y, w, h, r) {
+      c.beginPath();
+      c.moveTo(x + r, y); c.arcTo(x + w, y, x + w, y + h, r);
+      c.arcTo(x + w, y + h, x, y + h, r); c.arcTo(x, y + h, x, y, r);
+      c.arcTo(x, y, x + w, y, r); c.closePath();
+    }
+    function drawArrow(c, x1, y1, x2, y2, color) {
+      c.strokeStyle = color; c.lineWidth = 1.6;
+      c.beginPath(); c.moveTo(x1, y1); c.lineTo(x2, y2); c.stroke();
+      var a = Math.atan2(y2 - y1, x2 - x1);
+      c.beginPath();
+      c.moveTo(x2, y2);
+      c.lineTo(x2 - 7 * Math.cos(a - 0.4), y2 - 7 * Math.sin(a - 0.4));
+      c.lineTo(x2 - 7 * Math.cos(a + 0.4), y2 - 7 * Math.sin(a + 0.4));
+      c.closePath(); c.fillStyle = color; c.fill();
+    }
+    render();
+    var ro = window.ResizeObserver ? new ResizeObserver(render) : null;
+    if (ro) ro.observe(cv); else window.addEventListener("resize", render);
+  })();
+})();
+</script>
+</body>
+</html>

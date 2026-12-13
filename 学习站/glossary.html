@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>术语表与手册索引 · 循迹小车拆解</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="glossary">
+<div id="sidebar"></div>
+<button id="mobileBtn">☰</button>
+<div id="toc"></div>
+
+<main id="main">
+<div class="wrap">
+
+  <div class="topbar">
+    <div class="crumb">速查 · <b>术语与索引</b></div>
+    <div class="spacer"></div>
+    <span class="pill">缩写</span><span class="pill gray">单位</span><span class="pill gray">文件地图</span>
+  </div>
+
+  <h1>术语表与手册索引</h1>
+  <p class="muted">卡住的时候先来这里查一眼：这个词是什么意思、这个数从哪来、这个东西在哪个文件里。</p>
+
+  <div class="card">
+    <div class="row" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+      <input id="q" type="text" placeholder="输入关键词过滤下面的表：死区 / 1560 / MOE / 前馈 …"
+             style="flex:1;min-width:240px;background:#101722;border:1px solid var(--line);color:var(--fg);padding:9px 12px;border-radius:9px;font:inherit">
+      <button class="btn" id="qClear">清空</button>
+    </div>
+    <p class="small muted" style="margin:10px 0 0" id="qInfo">全部 96 条</p>
+  </div>
+
+  <h2 id="files">文件地图</h2>
+  <p class="small muted">17 个 <code>.c</code>。按"谁依赖谁"从上往下排。行数是实测（含注释）。</p>
+  <div class="table-wrap">
+  <table id="tb-files">
+    <tr><th>文件</th><th>行数</th><th>一句话职责</th><th>依赖</th><th>被谁用</th></tr>
+    <tr><td><code>main.c</code></td><td>123</td><td>开机顺序 + 主循环</td><td>全部</td><td>—</td></tr>
+    <tr><td><code>control.c</code></td><td>771</td><td>状态机 + 10ms 控制流水线 + 故障处理</td><td>track/pid/motor/encoder/gray/imu/led/bt/ui</td><td>main</td></tr>
+    <tr><td><code>track.c</code></td><td>398</td><td>赛道分段、位姿积分、到点判断、制导</td><td>params/imu/gray</td><td>control/shell/ui</td></tr>
+    <tr><td><code>shell.c</code></td><td>525</td><td>蓝牙命令行 + 遥测帧</td><td>bt/params/control/…</td><td>main</td></tr>
+    <tr><td><code>ui.c</code></td><td>228</td><td>OLED 界面、100ms 刷新</td><td>oled/control/track/…</td><td>main/control</td></tr>
+    <tr><td><code>params.c</code></td><td>226</td><td>参数默认值/范围/Flash 保存</td><td>—</td><td>几乎全部</td></tr>
+    <tr><td><code>oled.c</code></td><td>242</td><td>SSD1306 显存与绘图</td><td>i2c_soft</td><td>ui</td></tr>
+    <tr><td><code>motor.c</code></td><td>222</td><td>TB6612 + TIM1 PWM + 五层保护</td><td>params</td><td>control/shell/timer/it</td></tr>
+    <tr><td><code>gray.c</code></td><td>216</td><td>4051 选通 + ADC + 质心 + 校准</td><td>params/timer/bt</td><td>control/track/ui/shell</td></tr>
+    <tr><td><code>imu.c</code></td><td>148</td><td>MPU6050 配置、读角速度、零偏</td><td>i2c_soft/params</td><td>control/track/shell/ui</td></tr>
+    <tr><td><code>bt.c</code></td><td>141</td><td>USART2 环形缓冲 + 格式化输出</td><td>—</td><td>shell/gray/control</td></tr>
+    <tr><td><code>led.c</code></td><td>115</td><td>灯效状态机 + 按键消抖</td><td>timer</td><td>main/control</td></tr>
+    <tr><td><code>timer.c</code></td><td>114</td><td>TIM4 1ms 节拍 + 心跳 + 看门狗</td><td>motor</td><td>全部</td></tr>
+    <tr><td><code>i2c_soft.c</code></td><td>105</td><td>软件 I2C 位操作（两组引脚）</td><td>—</td><td>imu/oled</td></tr>
+    <tr><td><code>encoder.c</code></td><td>93</td><td>TIM2/3 编码器模式，差分测速</td><td>params</td><td>control/shell</td></tr>
+    <tr><td><code>pid.c</code></td><td>56</td><td>通用位置式 PID</td><td>—</td><td>control</td></tr>
+    <tr><td><code>ch32v20x_it.c</code></td><td>39</td><td>NMI/HardFault：先断电机再复位</td><td>motor</td><td>硬件异常</td></tr>
+  </table>
+  </div>
+
+  <h2 id="terms">术语表</h2>
+
+  <h3 id="sec1">控制</h3>
+  <div class="table-wrap">
+  <table id="tb-c">
+    <tr><th>术语</th><th>人话解释</th><th>在本工程里</th></tr>
+    <tr><td><code>PID</code></td><td>用"误差"算"该给多少"，P 管现在、I 管过去、D 管将来</td><td><code>pid.c</code>，四个环共用</td></tr>
+    <tr><td>前馈 FF</td><td>不靠反馈，直接按"大概需要多少"先给一个基础值，反馈只修零头</td><td>速度环 <code>SFF=0.075</code>；弧段 <code>ArcFF</code></td></tr>
+    <tr><td>抗饱和 windup</td><td>输出已经到顶了，积分还在累加，一旦松开会猛冲</td><td><code>PID_Update</code> 里"饱和时不提交积分"</td></tr>
+    <tr><td>门控积分</td><td>误差太大时暂停积分（但不清零），等误差小了再积</td><td>航向环 <code>HEAD_I_GATE_DEG=5°</code></td></tr>
+    <tr><td>微分低通</td><td>D 项对噪声极敏感，先滤一下再用</td><td><code>d_lpf = 0.5</code>（航向环）</td></tr>
+    <tr><td>死区 deadband</td><td>误差很小的时候不要动，否则原地抖</td><td>PID 输入死区；电机 PWM 死区 <code>DZL/DZR=8%</code></td></tr>
+    <tr><td>超调</td><td>冲过头再回来。Kp 太大或 Kd 太小的典型症状</td><td>调速度环时最先看到的现象</td></tr>
+    <tr><td>静差</td><td>稳定后和目标总差一点，靠 I 消除</td><td>直线末端偏 1.5° 就是静差</td></tr>
+    <tr><td>串级控制</td><td>外环的输出是内环的目标。本工程是三层：路线→转向→速度</td><td><code>control.c</code> 的 6 段流水线</td></tr>
+  </table>
+  </div>
+
+  <h3 id="sec2">机械与运动</h3>
+  <div class="table-wrap">
+  <table id="tb-m">
+    <tr><th>术语</th><th>人话解释</th><th>本工程数值</th></tr>
+    <tr><td><code>CPR</code></td><td>轮子转一圈，编码器输出多少个计数</td><td>1560 = 13 线 × 4 倍频 × 30 减速比</td></tr>
+    <tr><td>轮距 W</td><td>两个轮子中心的距离（不是外缘）</td><td>112.5 mm（实测）</td></tr>
+    <tr><td>轮径 D</td><td>轮胎直径，决定 mm/计数</td><td>65 mm</td></tr>
+    <tr><td>减速比</td><td>电机转 30 圈，输出轴转 1 圈</td><td>MG513P30 = 30:1</td></tr>
+    <tr><td>差速</td><td>两边轮子速度不同 → 车转弯</td><td><code>vl = v + ωW/2</code></td></tr>
+    <tr><td>转弯半径 R</td><td>R = v/ω。R 越小转得越急</td><td>弧段 R=360mm，对应 ω=v/R</td></tr>
+    <tr><td>打滑</td><td>轮子转了但车没走那么远，里程会虚高</td><td>起步加速度限 1200mm/s² 就是为了防它</td></tr>
+  </table>
+  </div>
+
+  <h3 id="sec3">电气与驱动</h3>
+  <div class="table-wrap">
+  <table id="tb-e">
+    <tr><th>术语</th><th>人话解释</th><th>本工程</th></tr>
+    <tr><td><code>PWM</code></td><td>用占空比假装模拟电压。20kHz 高于人耳，电机不啸叫</td><td>TIM1，ARR=4799</td></tr>
+    <tr><td>占空比</td><td>一个周期里高电平占多少</td><td><code>CCR/ARR</code>，代码里用 %</td></tr>
+    <tr><td><code>MOE</code></td><td>高级定时器的主输出使能位，不开就没有波形</td><td><code>TIM_CtrlPWMOutputs(TIM1, ENABLE)</code></td></tr>
+    <tr><td>短路制动</td><td>H 桥上下管同时导通，电机两端短接，转子和定子"咬住"</td><td><code>IN1=IN2=1</code>，<code>Motor_Brake()</code></td></tr>
+    <tr><td>滑行 coast</td><td>H 桥全关，电机自由转</td><td>老版本这么停，多滑 600mm</td></tr>
+    <tr><td>堵转</td><td>通电但转不动，电流全变成热</td><td>400ms 判定，立刻断电</td></tr>
+    <tr><td>开漏 OD</td><td>只能拉低不能拉高，必须外接上拉电阻</td><td>I2C 的 SDA 必须开漏</td></tr>
+    <tr><td>上拉</td><td>把线默认拉到高电平，谁拉低谁说话</td><td>按键内部上拉；I2C 模块 4.7k</td></tr>
+  </table>
+  </div>
+
+  <h3 id="sec4">算法与几何</h3>
+  <div class="table-wrap">
+  <table id="tb-a">
+    <tr><th>术语</th><th>人话解释</th><th>本工程</th></tr>
+    <tr><td><code>LOS</code></td><td>视线制导：不瞄准终点，瞄准前方固定距离处的点，天然平滑</td><td><code>LOS=150mm</code>，<code>guide=1</code> 时启用</td></tr>
+    <tr><td>质心</td><td>8 路黑度加权平均，得到"线在车中心左边多少毫米"</td><td><code>Σ(b·x)/Σb</code>，x=(i−3.5)×间距</td></tr>
+    <tr><td>归一化</td><td>把原始 ADC 变成 0~1 的"黑度"，抵消每路灵敏度差异</td><td><code>(white−raw)/(white−black)</code></td></tr>
+    <tr><td>迟滞</td><td>进线和出线用两个不同阈值，防止在阈值附近反复跳</td><td>0.55 进 / 0.40 出</td></tr>
+    <tr><td>中点积分</td><td>用区间中点的方向算位移，比起点方向准一个量级</td><td><code>mid = yaw + dyaw/2</code></td></tr>
+    <tr><td><code>AIM</code> 内收</td><td>直线终点故意往弧心方向收一点，保证能碰到黑线</td><td><code>AIM=50mm</code></td></tr>
+    <tr><td>出弧补偿</td><td>探头在轮轴前方，出弧时车头比切线差一个角度</td><td>δ=asin(L/R)，L=100,R=400 → 14.5°</td></tr>
+    <tr><td>图中断锁航向</td><td>不看线，只保持一个绝对方向往前走</td><td><code>guide=0</code>（默认，参考代码都这样）</td></tr>
+  </table>
+  </div>
+
+  <h3 id="sec5">芯片与外设</h3>
+  <div class="table-wrap">
+  <table id="tb-h">
+    <tr><th>术语</th><th>人话解释</th><th>本工程</th></tr>
+    <tr><td><code>RISC-V</code></td><td>开放指令集。这颗是 RV32IMAC，不带 MMU</td><td>CH32V203C8T6</td></tr>
+    <tr><td><code>CSR</code></td><td>RISC-V 的控制状态寄存器（相当于 ARM 的 SCS）</td><td>中断使能、机器模式</td></tr>
+    <tr><td><code>PFIC</code></td><td>WCH 的中断控制器，NVIC 的同类</td><td><code>NVIC_*</code> 函数操作的就是它</td></tr>
+    <tr><td>WCH-Interrupt-fast</td><td>硬件压栈的快中断属性，省掉软件保存现场</td><td><code>__attribute__((interrupt("WCH-Interrupt-fast")))</code></td></tr>
+    <tr><td><code>DLPF</code></td><td>MPU6050 内部的数字低通，滤电机振动</td><td><code>CONFIG=0x03</code> → 44Hz</td></tr>
+    <tr><td><code>LSI</code></td><td>内部低速 RC（约 40kHz），看门狗用它</td><td>IWDG 分频 64，重装 625 → 1s</td></tr>
+    <tr><td>页寻址</td><td>SSD1306 把 64 行分成 8 页，每页 8 像素高</td><td>显存 8×128 字节</td></tr>
+  </table>
+  </div>
+
+  <h2 id="units">单位与符号</h2>
+  <div class="table-wrap">
+  <table id="tb-u">
+    <tr><th>单位</th><th>出现在哪</th><th>注意</th></tr>
+    <tr><td>mm</td><td><code>Gray_Pos()</code>、<code>g.seg_mm</code>、<code>FW</code></td><td>横向偏差和里程都是 mm，别和计数混</td></tr>
+    <tr><td>mm/s</td><td><code>Encoder_GetVL()</code>、<code>v_ref</code>、<code>vs/va</code></td><td>速度环的输入输出都是 mm/s</td></tr>
+    <tr><td>rad</td><td><code>Pose_t.yaw</code>、<code>s_head_err</code></td><td>内部一律弧度，只有显示时才 ×57.3</td></tr>
+    <tr><td>rad/s</td><td><code>s_omega</code>、PID 的航向/循线输出</td><td><code>OMEGA_MAX=3.0</code></td></tr>
+    <tr><td>%</td><td>PWM、速度档 <code>s_speed_pct</code>、黑度</td><td>三种完全不同的百分数，看变量名区分</td></tr>
+    <tr><td>°/s</td><td>陀螺原始换算</td><td><code>raw/65.5</code>，之后乘 π/180 变 rad/s</td></tr>
+    <tr><td>计数</td><td>编码器 <code>CNT</code>、累计计数</td><td>1 计数 = πD/CPR ≈ 0.131mm</td></tr>
+    <tr><td>ms / µs</td><td>定时、超时、采样等待</td><td><code>Sys_Millis()</code>、<code>Sys_DelayUs()</code></td></tr>
+  </table>
+  </div>
+
+  <h2 id="manual">手册索引</h2>
+  <p class="small muted">"我想干什么 → 查哪一章"。"寄存器"一列是 CH32 的 SFR 名字，和 STM32 不完全一样。</p>
+  <div class="table-wrap">
+  <table id="tb-idx">
+    <tr><th>外设</th><th>手册章节主题</th><th>本工程文件</th><th>关键寄存器</th><th>关键库函数</th></tr>
+    <tr><td>GPIO</td><td>通用输入输出 / 复用功能</td><td><code>board.h</code>、各驱动 Init</td><td>CFGLR/CFGHR、OUTDR、BSHR、BCR、INDR</td><td><code>GPIO_Init</code> <code>GPIO_SetBits</code></td></tr>
+    <tr><td>AFIO</td><td>复用重映射</td><td><code>motor.c</code>（关闭 JTAG 释放 PA15 等）</td><td>PCFR1</td><td><code>GPIO_PinRemapConfig</code></td></tr>
+    <tr><td>RCC</td><td>复位与时钟控制</td><td><code>system_ch32v20x.c</code>、各 Init 首行</td><td>CTLR、CFGR0、APB1PCENR、APB2PCENR</td><td><code>RCC_APB2PeriphClockCmd</code></td></tr>
+    <tr><td>TIM1</td><td>高级控制定时器</td><td><code>motor.c</code></td><td>CTLR1、PSC、ATRLR、CH1CVR/CH2CVR、BDTR</td><td><code>TIM_OC1Init</code> <code>TIM_CtrlPWMOutputs</code></td></tr>
+    <tr><td>TIM2/3</td><td>通用定时器 · 编码器接口</td><td><code>encoder.c</code></td><td>SMCFGR、CHCTLR1、CCER、CNT</td><td><code>TIM_EncoderInterfaceConfig</code></td></tr>
+    <tr><td>TIM4</td><td>通用定时器 · 时基</td><td><code>timer.c</code></td><td>PSC、ATRLR、INTFR</td><td><code>TIM_TimeBaseInit</code> <code>TIM_ITConfig</code></td></tr>
+    <tr><td>ADC1</td><td>模数转换</td><td><code>gray.c</code></td><td>RSQR1/RSQR3、SAMPTR1/2、CTLR2、RDATAR、STATR</td><td><code>ADC_RegularChannelConfig</code></td></tr>
+    <tr><td>USART2</td><td>通用同步异步收发</td><td><code>bt.c</code></td><td>STATR、DATAR、CTLR1/2/3、BRR</td><td><code>USART_Init</code> <code>USART_SendData</code></td></tr>
+    <tr><td>IWDG</td><td>独立看门狗</td><td><code>timer.c</code></td><td>CTLR、PSCR、RLDR</td><td><code>IWDG_WriteAccessCmd</code> <code>IWDG_ReloadCounter</code></td></tr>
+    <tr><td>FLASH</td><td>闪存编程</td><td><code>params.c</code></td><td>KEYR、CTLR、STATR、ADDR</td><td><code>FLASH_ProgramWord</code> <code>FLASH_ErasePage</code></td></tr>
+    <tr><td>PFIC/NVIC</td><td>中断与异常</td><td><code>timer.c</code>、<code>bt.c</code></td><td>（由库函数封装）</td><td><code>NVIC_Init</code> <code>NVIC_PriorityGroupConfig</code></td></tr>
+  </table>
+  </div>
+
+  <h2 id="pit">踩坑汇总</h2>
+  <p class="small muted">散在各模块页里的坑，这里一次列全。每一条都真实踩过。</p>
+  <div class="table-wrap">
+  <table id="tb-pit">
+    <tr><th>#</th><th>现象</th><th>根因</th><th>在哪解决的</th></tr>
+    <tr><td>1</td><td>PWM 配好了但没波形</td><td>高级定时器忘了开 MOE</td><td><code>motor.c</code> <code>TIM_CtrlPWMOutputs</code></td></tr>
+    <tr><td>2</td><td>上电瞬间车猛窜一下</td><td>先配了复用输出，后拉低 STBY</td><td><code>Motor_Init</code> 的顺序</td></tr>
+    <tr><td>3</td><td>停车后还滑 600mm</td><td>用了滑行而不是短路制动</td><td><code>Motor_Brake()</code></td></tr>
+    <tr><td>4</td><td>编码器计数乱跳</td><td>没开输入滤波，电机干扰串进来</td><td><code>ICFilter=6</code></td></tr>
+    <tr><td>5</td><td>编码器计数为 0</td><td>模块供了 5V 而信号是 3.3V 电平</td><td>供电改 3V3</td></tr>
+    <tr><td>6</td><td>编码器计数为负</td><td>A/B 相接反</td><td><code>ENC_DIR_L/R</code></td></tr>
+    <tr><td>7</td><td>里程越走越不准</td><td>用 16 位 CNT 直接读，回绕时跳变</td><td><code>(int16_t)</code> 差分</td></tr>
+    <tr><td>8</td><td>灰度 8 路读数一样</td><td>地址线没接，或 OUT 没接到 PA5</td><td>飞线 H3.3 → PA5</td></tr>
+    <tr><td>9</td><td>灰度值随环境光漂</td><td>用了固定阈值</td><td>归一化 + 背景学习</td></tr>
+    <tr><td>10</td><td>车在线上原地绕圈</td><td>加权门限太低，噪声把 pos 拉到 +28mm</td><td><code>LINE_WEIGHT_TH=0.40</code></td></tr>
+    <tr><td>11</td><td>直线末端判到点太早</td><td>场地中线折痕只闪 1~2 帧</td><td><code>LINE_HIT_FRAMES=4</code> + 80% 后才认</td></tr>
+    <tr><td>12</td><td>进不了弧，冲出去</td><td>终点没往弧心内收</td><td><code>AIM=50mm</code></td></tr>
+    <tr><td>13</td><td>出弧后方向偏</td><td>探头在轮轴前方，出弧时车头差 δ</td><td>出弧航向补偿 <code>asin(L/R)</code></td></tr>
+    <tr><td>14</td><td>60% 档时车往弧内切</td><td>前馈没按实际车速缩放</td><td><code>ArcFF</code> 乘 <code>s_v/v_ref</code></td></tr>
+    <tr><td>15</td><td>发车瞬间车猛甩</td><td>切换转向方式时 PID 积分没清</td><td><code>PID_Reset</code> on steer change</td></tr>
+    <tr><td>16</td><td>待机一会儿发车是歪的</td><td>空闲时也在积分航向</td><td><code>Pose_Update</code> 只在 RUN 调</td></tr>
+    <tr><td>17</td><td>OLED 不亮</td><td>地址错（0x78/0x7A）或 SDA 不是开漏</td><td><code>SI2C_Probe</code> 自动试两个地址</td></tr>
+    <tr><td>18</td><td>OLED 刷一次卡 60ms</td><td>整屏 1KB 一次推完</td><td><code>OLED_Task</code> 一次一页</td></tr>
+    <tr><td>19</td><td>蓝牙打印一多就丢数据</td><td>9600 波特率塞不住 512 字节的缓冲</td><td><code>BT_TxFree()</code> 流控</td></tr>
+    <tr><td>20</td><td>SAVE 后重启参数丢了</td><td>CH32 擦除后不是 0xFF，判"全 FF"失效</td><td>magic + version + checksum</td></tr>
+    <tr><td>21</td><td>主循环卡住，车一直冲</td><td>没有心跳保护</td><td><code>Sys_Heartbeat</code> + 60ms 硬关</td></tr>
+    <tr><td>22</td><td>故障时车还冲一小段</td><td>先打印再断电</td><td><code>Fault()</code> 第一行断电</td></tr>
+  </table>
+  </div>
+
+  <h2 id="data">数据速查</h2>
+  <div class="grid g3">
+    <div class="card flat" style="margin:0">
+      <span class="pill">机械</span>
+      <div class="kv" style="margin-top:8px"><dt>CPR</dt><dd>1560（左右相同）</dd></div>
+      <div class="kv"><dt>轮距</dt><dd>112.5 mm</dd></div>
+      <div class="kv"><dt>轮径</dt><dd>65 mm</dd></div>
+      <div class="kv"><dt>mm/计数</dt><dd>≈0.131</dd></div>
+      <div class="kv"><dt>减速比</dt><dd>30:1</dd></div>
+    </div>
+    <div class="card flat" style="margin:0">
+      <span class="pill">电子</span>
+      <div class="kv" style="margin-top:8px"><dt>PWM</dt><dd>20 kHz（ARR 4799）</dd></div>
+      <div class="kv"><dt>控制周期</dt><dd>10 ms</dd></div>
+      <div class="kv"><dt>PWM 上限</dt><dd>80%（可调到 95）</dd></div>
+      <div class="kv"><dt>死区</dt><dd>8%</dd></div>
+      <div class="kv"><dt>斜率</dt><dd>4%/10ms</dd></div>
+    </div>
+    <div class="card flat" style="margin:0">
+      <span class="pill">场地</span>
+      <div class="kv" style="margin-top:8px"><dt>宽 FW</dt><dd>1000 mm</dd></div>
+      <div class="kv"><dt>弧半径 FR</dt><dd>360 mm</dd></div>
+      <div class="kv"><dt>圈数</dt><dd>4</dd></div>
+      <div class="kv"><dt>速度</dt><dd>直 400 / 弧 300 / 入弧 220</dd></div>
+      <div class="kv"><dt>前视 LOS</dt><dd>150 mm</dd></div>
+    </div>
+    <div class="card flat" style="margin:0">
+      <span class="pill">通信</span>
+      <div class="kv" style="margin-top:8px"><dt>波特率</dt><dd>9600 8N1</dd></div>
+      <div class="kv"><dt>接收缓冲</dt><dd>128 B</dd></div>
+      <div class="kv"><dt>发送缓冲</dt><dd>512 B</dd></div>
+      <div class="kv"><dt>遥测</dt><dd>T 帧 10Hz / R 帧 8Hz</dd></div>
+    </div>
+    <div class="card flat" style="margin:0">
+      <span class="pill">安全</span>
+      <div class="kv" style="margin-top:8px"><dt>心跳</dt><dd>60 ms</dd></div>
+      <div class="kv"><dt>堵转</dt><dd>400 ms（≥35% PWM 且 &lt;30mm/s）</dd></div>
+      <div class="kv"><dt>反向</dt><dd>250 ms</dd></div>
+      <div class="kv"><dt>看门狗</dt><dd>≈1 s</dd></div>
+      <div class="kv"><dt>运行上限</dt><dd>150 s</dd></div>
+    </div>
+    <div class="card flat" style="margin:0">
+      <span class="pill">存储</span>
+      <div class="kv" style="margin-top:8px"><dt>Flash</dt><dd>64 KB</dd></div>
+      <div class="kv"><dt>RAM</dt><dd>20 KB</dd></div>
+      <div class="kv"><dt>参数页</dt><dd>0x0800F000（最后 4KB）</dd></div>
+      <div class="kv"><dt>实际占用</dt><dd>Flash ≈43KB / RAM ≈2.9KB</dd></div>
+    </div>
+  </div>
+
+  <div class="card flat">
+    <h3 style="margin-top:0" id="sec6">下一步</h3>
+    <p class="small" style="margin:0">查不到的东西，回到对应的模块页；想理解全貌，回 <a href="arch.html">架构与分层</a>；
+    想知道代码怎么从零写出来，去 <a href="handwrite.html">怎么手写出这么多代码</a>。</p>
+  </div>
+
+</div>
+</main>
+
+<script src="assets/app.js"></script>
+<script>
+(function () {
+  var q = document.getElementById("q"), info = document.getElementById("qInfo");
+  var rows = Site.$$("#main table tr").filter(function (tr) { return tr.querySelector("td"); });
+  var total = rows.length;
+  function norm(s) { return (s || "").toLowerCase().replace(/\s+/g, ""); }
+  function apply() {
+    var k = norm(q.value);
+    var n = 0;
+    rows.forEach(function (tr) {
+      var hit = !k || norm(tr.textContent).indexOf(k) >= 0;
+      tr.style.display = hit ? "" : "none";
+      if (hit) n++;
+    });
+    // 隐藏没有可见行的表
+    Site.$$("#main table").forEach(function (tb) {
+      var any = Array.prototype.some.call(tb.rows, function (r, i) {
+        return i === 0 || r.style.display !== "none";
+      });
+      tb.parentNode.style.display = any ? "" : "none";
+    });
+    info.textContent = k ? ("匹配 " + n + " / " + total + " 条") : ("全部 " + total + " 条");
+  }
+  q.addEventListener("input", apply);
+  document.getElementById("qClear").onclick = function () { q.value = ""; apply(); q.focus(); };
+  apply();
+})();
+</script>
+</body>
+</html>

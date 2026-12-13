@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>循迹小车 · 代码拆解学习站</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="index">
+<div id="sidebar"></div>
+<button id="mobileBtn">☰</button>
+<div id="toc"></div>
+
+<main id="main">
+<div class="wrap">
+
+  <div class="hero">
+    <div class="kicker">CH32V203C8T6 · RISC-V · 裸机 C · 约 2600 行手写代码</div>
+    <h1>用一套真实参赛代码，学会写嵌入式</h1>
+    <p>
+      这是「嘻哈队 24 循迹小车」的完整拆解。不是讲概念，而是把 17 个源文件一行一行拆开：
+      <b>这个模块为什么存在 → 手册哪一章管它 → 寄存器怎么算 → 代码为什么这么写 → 你自己怎么写出来</b>。
+      学完你应该能在空工程里，从点亮一颗 LED 开始，把这套系统重新搭一遍。
+    </p>
+    <div class="btnrow" style="margin-top:18px">
+      <a class="btn primary" href="arch.html" style="text-decoration:none">从架构开始 →</a>
+      <a class="btn" href="handwrite.html" style="text-decoration:none">我只想知道怎么手写</a>
+      <a class="btn" href="debug.html" style="text-decoration:none">我要去调车</a>
+    </div>
+  </div>
+
+  <div class="stats">
+    <div class="stat"><div class="n">17</div><div class="l">个 .c 模块</div></div>
+    <div class="stat"><div class="n">3762</div><div class="l">行 C 代码（含注释）</div></div>
+    <div class="stat"><div class="n">10<span style="font-size:13px">ms</span></div><div class="l">控制周期</div></div>
+    <div class="stat"><div class="n">4</div><div class="l">个定时器分工</div></div>
+    <div class="stat"><div class="n">43<span style="font-size:13px">KB</span></div><div class="l">Flash 占用 / 64KB</div></div>
+    <div class="stat"><div class="n">2.9<span style="font-size:13px">KB</span></div><div class="l">RAM 占用 / 20KB</div></div>
+  </div>
+
+  <div class="card">
+    <h2 id="what">这套代码到底在解决什么问题</h2>
+    <p>赛道上只有左右两个半圆弧画了黑线，上下两条直线<b>地上什么都没有</b>。所以一辆车要同时会两种走法：</p>
+    <div class="grid g2" style="margin-top:14px">
+      <div class="card flat" style="margin:0">
+        <span class="pill">有黑线的弧段</span>
+        <h3 class="notoc" style="margin-top:10px" id="sec1">跟着线走</h3>
+        <p class="small">8 路灰度探头看到线偏左还是偏右 → 加权质心算出横向偏差 mm → PD 算出该转多快 → 差速分配给左右轮。</p>
+        <p class="small muted">关键：<code>gray.c</code> 归一化 + <code>pid.c</code> + <code>control.c</code> 的 <code>STEER_LINE</code></p>
+      </div>
+      <div class="card flat" style="margin:0">
+        <span class="pill warn">没黑线的直线段</span>
+        <h3 class="notoc" style="margin-top:10px" id="sec2">闭着眼睛走</h3>
+        <p class="small">地上没线，只能靠 MPU6050 陀螺仪保持航向 + 编码器算走了多远。到没到点，靠"探头重新压到黑线"这个事件判断。</p>
+        <p class="small muted">关键：<code>imu.c</code> + <code>track.c</code> 的 <code>SEG_LINE</code> + <code>STEER_HEADING</code></p>
+      </div>
+    </div>
+    <div class="note" style="margin-top:16px">
+      <b>整份代码的价值就在这个分界上</b>
+      几乎所有调车时间都花在两个地方的切换：什么时候该信传感器、什么时候该信惯性推算、切换的那一瞬间车会不会"拐错"。
+      后面的 <a href="m-track.html">赛道几何</a> 和 <a href="theory.html">几何推导</a> 都在讲这件事。
+    </div>
+  </div>
+
+  <h2 id="path">学习路径：六个关卡，一关一关过</h2>
+  <p class="muted small">按顺序走。每一关都有"能自己写出来"的验收标准，做不到就别往下走 —— 嵌入式最大的坑是<b>带着不懂的代码往上堆</b>。</p>
+
+  <div class="grid g2" style="margin-top:16px">
+    <a class="tile" href="arch.html" data-page="arch">
+      <div class="chk"></div><div class="k">关卡 1 · 30 分钟</div>
+      <b>看懂整体架构</b>
+      <p>5 个层次、17 个文件各自负责什么、谁调用谁、数据从传感器到 PWM 怎么流。能画出这张图，就算过关。</p>
+    </a>
+    <a class="tile" href="boot.html" data-page="boot">
+      <div class="chk"></div><div class="k">关卡 2 · 1 小时</div>
+      <b>看懂程序怎么跑起来</b>
+      <p>从复位向量到 <code>main()</code>、时钟怎么配到 96MHz、为什么电机要第一个初始化、10ms 节拍从哪来。</p>
+    </a>
+    <a class="tile" href="chip.html" data-page="chip">
+      <div class="chk"></div><div class="k">关卡 3 · 2 小时</div>
+      <b>会查芯片手册</b>
+      <p>CH32V203 参考手册该怎么读、GPIO/TIM/ADC/USART 的关键寄存器、位怎么算、库函数和寄存器的对应关系。</p>
+    </a>
+    <a class="tile" href="m-motor.html" data-page="m-motor">
+      <div class="chk"></div><div class="k">关卡 4 · 分模块</div>
+      <b>逐个写通 10 个模块</b>
+      <p>电机 → 编码器 → 灰度 → I2C/OLED → IMU → 串口 → 参数 → PID → 几何 → 主控。每个模块都有"从手册推导到手写"的全过程。</p>
+    </a>
+    <a class="tile" href="theory.html" data-page="theory">
+      <div class="chk"></div><div class="k">关卡 5 · 反复回看</div>
+      <b>补数学和控制</b>
+      <p>差速运动学、位姿积分、PID 每一行为什么那么写、前馈、LOS、出弧航向补偿的几何推导。</p>
+    </a>
+    <a class="tile" href="handwrite.html" data-page="handwrite">
+      <div class="chk"></div><div class="k">关卡 6 · 长期</div>
+      <b>掌握"写这么多代码"的方法</b>
+      <p>为什么是 17 个文件而不是 1 个、命名和分层规则、增量开发的正确顺序、以及一份 14 天计划。</p>
+    </a>
+  </div>
+
+  <h2 id="all">全部页面</h2>
+
+  <h3 style="margin-top:20px" id="sec3">看懂全局</h3>
+  <div class="grid g3">
+    <a class="tile" href="arch.html" data-page="arch"><div class="chk"></div><div class="k">全局</div><b>架构与分层</b><p>交互式分层图、文件地图、依赖关系、一次控制的全链路</p></a>
+    <a class="tile" href="boot.html" data-page="boot"><div class="chk"></div><div class="k">全局</div><b>上电流程与主循环</b><p>启动代码 → 时钟树 → 初始化顺序 → 中断优先级 → 看门狗</p></a>
+    <a class="tile" href="hardware.html" data-page="hardware"><div class="chk"></div><div class="k">全局</div><b>硬件接线与电源</b><p>引脚总表、电源树、6 组外接线、唯一那根飞线</p></a>
+    <a class="tile" href="chip.html" data-page="chip"><div class="chk"></div><div class="k">全局</div><b>芯片手册导读</b><p>RISC-V 基础、手册章节地图、六个外设的寄存器速查</p></a>
+  </div>
+
+  <h3 style="margin-top:22px" id="sec4">模块逐个攻破</h3>
+  <div class="grid g3">
+    <a class="tile" href="m-motor.html" data-page="m-motor"><div class="chk"></div><div class="k">1 · 执行</div><b>电机驱动与 PWM</b><p>TB6612 真值表、20kHz PWM 怎么算、死区/斜率/限幅五层保护</p></a>
+    <a class="tile" href="m-encoder.html" data-page="m-encoder"><div class="chk"></div><div class="k">2 · 感知</div><b>编码器测速</b><p>正交解码 4 倍频、16 位回绕、测速滤波、CPR 标定</p></a>
+    <a class="tile" href="m-gray.html" data-page="m-gray"><div class="chk"></div><div class="k">3 · 感知</div><b>灰度循迹探头</b><p>74HC4051 分时复用、ADC 采样时序、归一化、质心、边沿检测</p></a>
+    <a class="tile" href="m-i2c-oled.html" data-page="m-i2c-oled"><div class="chk"></div><div class="k">4 · 人机</div><b>软件 I2C 与 OLED</b><p>I2C 时序逐位动画、ACK 怎么读、SSD1306 页寻址与显存</p></a>
+    <a class="tile" href="m-imu.html" data-page="m-imu"><div class="chk"></div><div class="k">5 · 感知</div><b>MPU6050 陀螺仪</b><p>寄存器配置、量程换算、零偏标定、为什么只用 Z 轴</p></a>
+    <a class="tile" href="m-uart-params.html" data-page="m-uart-params"><div class="chk"></div><div class="k">6 · 调试</div><b>蓝牙命令与 Flash 参数</b><p>中断收发环形缓冲、命令解析、参数表、Flash 掉电保存</p></a>
+    <a class="tile" href="m-pid.html" data-page="m-pid"><div class="chk"></div><div class="k">7 · 算法</div><b>PID 控制器</b><p>位置式 PID、抗饱和、微分低通、阶跃响应可视化</p></a>
+    <a class="tile" href="m-track.html" data-page="m-track"><div class="chk"></div><div class="k">8 · 决策</div><b>赛道几何与位姿</b><p>分段状态机、位姿积分、LOS 制导、内收 AIM、出弧补偿</p></a>
+    <a class="tile" href="m-control.html" data-page="m-control"><div class="chk"></div><div class="k">9 · 核心</div><b>控制主循环</b><p>一个 10ms 周期的完整流水线、三环串联、差速分配、故障保护</p></a>
+    <a class="tile" href="m-ui.html" data-page="m-ui"><div class="chk"></div><div class="k">10 · 人机</div><b>界面 / LED / 按键</b><p>显存+脏页推送、汉字显示、灯效状态机、按键消抖</p></a>
+  </div>
+
+  <h3 style="margin-top:22px" id="sec5">从会看到会写</h3>
+  <div class="grid g3">
+    <a class="tile" href="theory.html" data-page="theory"><div class="chk"></div><div class="k">实战</div><b>控制与几何速查</b><p>差速运动学、位姿积分、三环结构、全部公式的推导</p></a>
+    <a class="tile" href="handwrite.html" data-page="handwrite"><div class="chk"></div><div class="k">实战</div><b>怎么手写出这么多代码</b><p>分层与命名规范、增量开发顺序、14 天计划、常见翻车点</p></a>
+    <a class="tile" href="debug.html" data-page="debug"><div class="chk"></div><div class="k">实战</div><b>调参与故障诊断</b><p>参数表、故障码、症状→原因→改哪里 诊断树、蓝牙命令全集</p></a>
+    <a class="tile" href="glossary.html" data-page="glossary"><div class="chk"></div><div class="k">实战</div><b>术语表与手册索引</b><p>缩写速查、手册索引、文件地图、踩坑记录汇总</p></a>
+  </div>
+
+  <h2 id="how">怎么用这个站</h2>
+  <div class="steps">
+    <li><b>先别读代码，先看架构和上电流程</b>两个页面，把"程序从哪开始、按什么顺序跑"这件事弄清楚。这一步没通，后面每个模块都像孤岛。</li>
+    <li><b>然后按模块顺序走</b>。模块页的固定结构是：<span class="pill gray">它解决什么问题</span> → <span class="pill gray">手册哪一章</span> → <span class="pill gray">寄存器怎么算</span> → <span class="pill gray">代码逐段</span> → <span class="pill gray">你自己写</span> → <span class="pill gray">怎么验证</span>。</li>
+    <li><b>每个模块都要落到板子上</b>。模块页最后都有"自测"：用哪个蓝牙命令、看到什么现象才算成功。没有板子就自学不了嵌入式。</li>
+    <li><b>最后啃 <a href="handwrite.html">怎么手写</a> 和 <a href="theory.html">数学</a></b>，这两页是把 10 个模块粘成一套系统的胶水。</li>
+    <li><b>找不到东西就按 <kbd>/</kbd></b>。左边栏顶部的搜索框是<b>全站搜</b>：输入"死区""出弧""CPR""Flash"这类词，直接跳到对应小节，不用一页页翻。</li>
+  </div>
+
+  <div class="tip">
+    <b>页面顶部的进度会存在浏览器本地</b>
+    每页底部有「标记本节完成」，完成后左侧导航的小圆点会变绿。换电脑不会同步，但清缓存前会一直在。
+  </div>
+
+  <div class="card flat" style="margin-top:30px">
+    <p class="small muted" style="margin:0">
+      代码来源：<code>24循迹小车/User/</code> · 主控 CH32V203C8T6（RISC-V，96MHz，64KB Flash / 20KB RAM）·
+      所有代码片段都从工程里原样摘出，行号对应 <code>User/Hardware/*.c</code>。
+    </p>
+  </div>
+
+</div>
+</main>
+<script src="assets/app.js"></script>
+</body>
+</html>

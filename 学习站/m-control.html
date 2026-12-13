@@ -1,0 +1,764 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 9 · 控制主循环 · 循迹小车拆解</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="m-control">
+<div id="sidebar"></div>
+<button id="mobileBtn">☰</button>
+<div id="toc"></div>
+
+<main id="main">
+<div class="wrap">
+
+  <div class="topbar">
+    <div class="crumb">模块 09 / 10 · <b>核心</b></div>
+    <div class="spacer"></div>
+    <span class="pill">control.c</span><span class="pill gray">10ms</span><span class="pill gray">状态机</span>
+  </div>
+
+  <h1>控制主循环</h1>
+  <p class="muted">771 行，全项目最长的文件。但它只做一件事：<b>每隔 10ms 把上一层的决定变成两个轮子的 PWM</b>，顺便保证车不会自杀。</p>
+
+  <h2 id="why">它到底要解决什么</h2>
+  <p>到了这一层，问题已经不是"某个外设怎么配"，而是<b>顺序和时序</b>：</p>
+  <div class="table-wrap">
+  <table>
+    <tr><th>需求</th><th>约束</th><th>代码里的对策</th></tr>
+    <tr><td>每 10ms 完整跑一遍"采样→决策→执行"</td><td>周期会抖，不能假设正好 10ms</td><td>用实测 <code>dt = now - s_last_ms</code>，并限幅 1~50ms</td></tr>
+    <tr><td>要能发车、停车、标定、测试、故障</td><td>同一个循环里干很多不同的事</td><td>8 个状态的状态机，switch 分发</td></tr>
+    <tr><td>直线和圆弧要用不同的转向算法</td><td>不能每段都手写一套</td><td>统一输出角速度 ω，转向方式由 <code>g.steer</code> 决定</td></tr>
+    <tr><td>题目要求"只能前进"</td><td>差速时内侧轮可能算出负速度</td><td>只前进钳位：把内侧的速度"转移"给外侧</td></tr>
+    <tr><td>不能烧电机、不能撞墙</td><td>堵转、编码器接反、程序卡死</td><td>四道检测 + 心跳保护 + 看门狗</td></tr>
+  </table>
+  </div>
+
+  <div class="note">
+    <b>为什么它是 771 行</b>
+    真正的控制逻辑只有 <code>RunStep()</code> 的 170 行。剩下的 600 行是：8 个状态的入口/出口、两个自检模式（<code>ST_TEST</code> 电机测试、<code>ST_SPIN</code> 原地转标定轮距）、
+    一大堆串口打印、以及给 OLED / 蓝牙用的观测接口。<b>读的时候先跳过自检模式，只跟 ST_RUN。</b>
+  </div>
+
+  <h2 id="states">8 个状态</h2>
+  <p>所有状态切换都走同一个函数，它只做两件事：记住新状态、记下进入时间。</p>
+  <div class="code" data-src="s-enter" data-title="control.c · Enter() / ResetLoops()  第 53–69 行"></div>
+
+  <div class="table-wrap">
+  <table>
+    <tr><th>状态</th><th>含义</th><th>怎么进入</th><th>怎么退出</th><th>电机</th></tr>
+    <tr><td><code>ST_IDLE</code></td><td>待机，等命令</td><td>上电 / <code>STOP</code> / 标定完</td><td><code>GO</code> → ARM，<code>MODE</code>，<code>CAL</code></td><td>PWM=0</td></tr>
+    <tr><td><code>ST_CAL</code></td><td>灰度校准</td><td><code>CAL</code> 命令</td><td>4 秒后自动回 IDLE</td><td>PWM=0</td></tr>
+    <tr><td><code>ST_ARM</code></td><td>发车倒计时 1 秒</td><td><code>GO</code> / KEY1</td><td>1 秒后 → RUN</td><td>PWM=0（还在标陀螺零偏）</td></tr>
+    <tr><td><code>ST_RUN</code></td><td><b>正式跑</b></td><td>ARM 结束</td><td>到点 → DONE；异常 → FAULT</td><td>受控</td></tr>
+    <tr><td><code>ST_DONE</code></td><td>到终点</td><td>路线跑完</td><td>1.5 秒后断 STBY</td><td>先短路制动，再断电</td></tr>
+    <tr><td><code>ST_FAULT</code></td><td>故障锁死</td><td>9 种故障之一</td><td>只能 <code>GO</code> / KEY2 重置</td><td>立即断 STBY</td></tr>
+    <tr><td><code>ST_TEST</code></td><td>开环测电机</td><td><code>MT:pct</code></td><td>1.5 秒后自动停</td><td>开环给定</td></tr>
+    <tr><td><code>ST_SPIN</code></td><td>原地转测轮距</td><td><code>SPIN:pct</code></td><td>转够角度 / 超时</td><td>一轮正一轮反</td></tr>
+  </table>
+  </div>
+
+  <div class="fig">
+    <canvas id="stCv" data-h="260"></canvas>
+    <div class="cap">状态转移图。粗线是从上电到正常跑的主路径；虚线是异常路径</div>
+  </div>
+
+  <h2 id="tick">一次控制周期的时间线</h2>
+  <p>这是 <code>Control_Step()</code> 的前半段，<b>顺序是有讲究的</b>，乱一步就出问题：</p>
+  <div class="code" data-src="s-sample" data-title="control.c · Control_Step() 采样与融合  第 582–626 行"></div>
+
+  <div class="steps">
+    <li><b>先算 dt</b> —— 必须在最前面，因为它由"现在"减去"上次"得到，后面所有积分都要用它。</li>
+    <li><b>采样编码器</b> —— <code>Encoder_Update(dt)</code> 顺便算出左右轮速度。它必须早于航向，因为编码器差速是陀螺的备份。</li>
+    <li><b>采一帧灰度</b> —— 一帧要 0.8ms，是这一拍里最慢的动作。放在这里是因为路线层马上就要用。</li>
+    <li><b>定航向</b> —— 三种情况：倒计时/标定中 → 喂零偏样本；陀螺正常 → 读角速度乘 dt；陀螺挂了 → 用编码器差速。这是全项目唯一"降级策略"最明显的地方。</li>
+    <li><b>积分位姿</b> —— <code>Pose_Update()</code> <b>只在 RUN 时调</b>。为什么？待机时车没动，但陀螺零偏会让航向慢慢漂，等发车时已经偏了 3 度。</li>
+    <li><b>状态机分发</b> —— 最后才 switch，因为前面几步是所有状态都需要的公共数据。</li>
+    <li><b>心跳</b> —— <code>Sys_Heartbeat()</code> 放在函数最后（包括提前 return 的分支里也要调），让 1ms 中断知道主循环还活着。</li>
+  </div>
+
+  <h2 id="pipeline">RunStep 的 6 段流水线</h2>
+  <p>这是全项目的核心。点"下一步"看数据怎么一拍一拍变成 PWM。</p>
+
+  <div class="grid g3" id="pipeGrid">
+    <div class="card flat pipe" data-i="0" style="margin:0"><span class="tag">① 路线</span><h3 style="margin:6px 0 4px;font-size:15px" id="sec1">Track_Step</h3><p class="small muted" style="margin:0">这一拍该看线还是看航向</p></div>
+    <div class="card flat pipe" data-i="1" style="margin:0"><span class="tag">② 转向</span><h3 style="margin:6px 0 4px;font-size:15px" id="sec2">角速度 ω</h3><p class="small muted" style="margin:0">航向 PD / 循线 PD + 前馈</p></div>
+    <div class="card flat pipe" data-i="2" style="margin:0"><span class="tag">③ 车速</span><h3 style="margin:6px 0 4px;font-size:15px" id="sec3">v 斜坡</h3><p class="small muted" style="margin:0">档位 × 目标，加速度限幅</p></div>
+    <div class="card flat pipe" data-i="3" style="margin:0"><span class="tag">④ 分配</span><h3 style="margin:6px 0 4px;font-size:15px" id="sec4">vl / vr</h3><p class="small muted" style="margin:0">差速 + 只前进钳位</p></div>
+    <div class="card flat pipe" data-i="4" style="margin:0"><span class="tag">⑤ 速度环</span><h3 style="margin:6px 0 4px;font-size:15px" id="sec5">PWM %</h3><p class="small muted" style="margin:0">前馈 + PI</p></div>
+    <div class="card flat pipe" data-i="5" style="margin:0"><span class="tag">⑥ 安全</span><h3 style="margin:6px 0 4px;font-size:15px" id="sec6">故障检测</h3><p class="small muted" style="margin:0">堵转 / 反向 / 噪声 / 超时</p></div>
+  </div>
+
+  <div class="btnrow" style="margin:12px 0">
+    <button class="btn primary" id="pNext">下一步</button>
+    <button class="btn" id="pReset">重置</button>
+  </div>
+
+  <div class="table-wrap">
+  <table id="pipeTb">
+    <tr><th>变量</th><th>来源</th><th>值</th><th>单位</th></tr>
+    <tr data-r="0"><td><code>gray_pos</code></td><td>Gray_Pos()</td><td>—</td><td>mm</td></tr>
+    <tr data-r="0"><td><code>g.steer</code></td><td>Track_Step()</td><td>—</td><td>枚举</td></tr>
+    <tr data-r="0"><td><code>g.v_ref</code></td><td>Track_Step()</td><td>—</td><td>mm/s</td></tr>
+    <tr data-r="1"><td><code>s_omega</code></td><td>PID / 前馈</td><td>—</td><td>rad/s</td></tr>
+    <tr data-r="2"><td><code>s_v</code></td><td>斜坡</td><td>—</td><td>mm/s</td></tr>
+    <tr data-r="3"><td><code>s_tl / s_tr</code></td><td>差速分配</td><td>—</td><td>mm/s</td></tr>
+    <tr data-r="4"><td><code>pl / pr</code></td><td>速度环</td><td>—</td><td>%</td></tr>
+    <tr data-r="5"><td>判定结果</td><td>安全检测</td><td>—</td><td>—</td></tr>
+  </table>
+  </div>
+
+  <h3 id="p1">① 路线层给一个 Guide_t</h3>
+  <div class="code" data-src="s-g1" data-title="control.c · RunStep() 第 1 段  第 420–435 行"></div>
+  <p class="small">这一段看起来只有两行有效代码（<code>Track_Step</code> + 故障判断），中间那 10 行是<b>诊断统计</b>：记录本段里最黑的一路有多黑、灰度突变最大值。
+  这些东西平时没用，但车"莫名其妙没认到线"时，串口打出来的这几个数能立刻告诉你是探头脏了还是阈值不对。</p>
+  <div class="tip"><b>设计经验</b>先写功能，再在旁边补 10 行诊断。调车时这 10 行的价值超过那 2 行。</div>
+
+  <h3 id="p2">② 转向：三种策略，一个输出</h3>
+  <div class="code" data-src="s-g2" data-title="control.c · RunStep() 第 2 段  第 501–529 行"></div>
+  <div class="table-wrap">
+  <table>
+    <tr><th>策略</th><th>输入</th><th>算法</th><th>用在</th></tr>
+    <tr><td><code>STEER_HEADING</code></td><td>航向误差 rad</td><td>PD + 门控积分</td><td>直线段（地上没线）</td></tr>
+    <tr><td><code>STEER_LINE</code></td><td>横向偏差 mm</td><td>曲率前馈 + PD</td><td>圆弧段（有线）</td></tr>
+    <tr><td><code>STEER_HOLD</code></td><td>—</td><td>保持上一拍 ω</td><td>短暂丢线的过渡</td></tr>
+  </table>
+  </div>
+  <p class="small">注意 <code>s_steer != s_prev_steer</code> 时会把两个 PID 都 <code>Reset</code>。为什么？因为切换那一刻误差的"历史"完全没意义了 ——
+  直线段积累的航向积分拿到弧段去用，车会立刻甩一下。**PID 的积分项是有"上下文"的，上下文变了必须清。**</p>
+
+  <h4>门控积分</h4>
+  <div class="code" data-src="s-gate" data-title="control.c · 门控积分  第 511–517 行"></div>
+  <p class="small">误差大于 5° 时 <code>ki = 0</code>（积分冻结，但<b>不清零</b>），回到 5° 以内才继续积。
+  这是抗饱和的一种变体：出弧的瞬间航向误差可能有 15°，如果这时候还积分，等误差变小了积分项已经顶满，车会冲过头。</p>
+
+  <h4>曲率前馈为什么要缩放</h4>
+  <div class="code" data-src="s-arcff" data-title="control.c · ArcFF()  第 400–408 行"></div>
+  <p class="small">track.c 算前馈用的是<b>满档</b>的圆弧速度 VA，而实际车速是 <code>s_v</code>（乘过速度档、过了加速度限制）。
+  不缩放的话，60% 档时前馈大了 1.67 倍，车会往弧内侧切 —— 实测量化的偏差是 <b>偏内 8.9mm</b>。乘一个 <code>s_v / g.v_ref</code> 就对了。</p>
+
+  <h3 id="p3">③ 车速：先限加速度，再谈速度</h3>
+  <div class="code" data-src="s-g34" data-title="control.c · RunStep() 第 3、4 段  第 531–544 行"></div>
+  <div class="kv"><dt>加速</dt><dd><code>1200 mm/s²</code> · 10ms 一拍 → 每拍最多 +12 mm/s · 0→400 需要 34 拍 ≈ 340ms</dd></div>
+  <div class="kv"><dt>减速</dt><dd>快 1.5 倍（<code>dv * 1.5</code>）—— 停车比起步更急，因为撞墙的代价更大</dd></div>
+  <div class="kv"><dt>为什么必须限</dt><dd>MG513 起步扭矩大，直接给 400mm/s 会让轮子打滑，打滑 → 编码器读数虚高 → 速度环以为到了 → 实际没到 → 积分越推越大</dd></div>
+
+  <h3 id="p4">④ 差速分配与"只前进"钳位</h3>
+  <div class="table-wrap">
+  <table>
+    <tr><th>公式</th><th>含义</th></tr>
+    <tr><td><code>vl = v + ω·W/2</code></td><td>左轮 = 平均速度 + 转速带来的差</td></tr>
+    <tr><td><code>vr = v − ω·W/2</code></td><td>右轮相反。ω 为正（右转）时左轮快、右轮慢，符合俯视直觉</td></tr>
+    <tr><td><code>W = 112.5mm</code></td><td>两轮中心距（实测，不是轮子外缘）</td></tr>
+  </table>
+  </div>
+  <p>麻烦在于：ω 一大，<code>vr</code> 就会算成负数。题目要求<b>只能前进</b>，所以不能让它反转。代码的处理是：</p>
+  <div class="code" data-src="s-clamp" data-title="control.c · 只前进钳位  第 541–542 行"></div>
+  <p class="small">关键在 <code>s_tl -= s_tr</code>：把负的那部分<b>减到另一侧去</b>，而不是简单归零。
+  如果只是 <code>s_tr = 0</code>，两侧速度差会变大，转弯半径就变了（车会突然转得更急）。减过去以后<b>差值保持不变</b>，只是整体往后平移 —— 转弯半径不变，车只是"绕内侧轮转"。</p>
+
+  <div class="fig">
+    <canvas id="diffCv" data-h="300"></canvas>
+    <div class="cap">拖动滑块看差速分配：绿=钳位前，青=钳位后（只前进），虚线是转弯圆</div>
+  </div>
+
+  <div class="ctrl">
+    <div class="row"><label>平均速度 v</label><input id="dv" type="range" min="0" max="600" step="10" value="300"><span class="val" data-for="dv"></span></div>
+    <div class="row"><label>角速度 ω</label><input id="dw" type="range" min="-3" max="3" step="0.05" value="1.2"><span class="val" data-for="dw"></span></div>
+  </div>
+  <div class="out" id="diffOut"></div>
+
+  <h3 id="p5">⑤ 速度环：前馈打底，PI 修偏差</h3>
+  <div class="code" data-src="s-g5" data-title="control.c · RunStep() 第 5 段  第 546–556 行"></div>
+  <div class="table-wrap">
+  <table>
+    <tr><th>项</th><th>公式</th><th>作用</th></tr>
+    <tr><td>前馈</td><td><code>sff × 目标速度</code>（0.075 %/(mm/s)）</td><td>一次给出"大概需要多少 PWM"，让 PI 只修剩下的零头</td></tr>
+    <tr><td>比例 P</td><td><code>skp × 误差</code>（0.05）</td><td>反应快慢</td></tr>
+    <tr><td>积分 I</td><td><code>ski × 误差 × dt</code>（0.6）</td><td>消掉静差（电池掉压、地面摩擦）</td></tr>
+  </table>
+  </div>
+  <div class="note">
+    <b>目标为 0 时必须 Reset，而不是让它慢慢积回去</b>
+    <code>if (s_tl &gt; 1.0f) … else { PID_Reset(&amp;s_pid_l); pl = 0; }</code><br>
+    停车时如果只把目标设成 0，积分项会停在原来那个正值（因为误差是负的，它要花好几秒才能退回来），
+    这期间轮子还在慢慢转。直接 Reset 是"确定性的停"。
+  </div>
+
+  <h3 id="p6">⑥ 安全检测：四道闸</h3>
+  <div class="code" data-src="s-g6" data-title="control.c · RunStep() 第 6 段  第 558–579 行"></div>
+  <div class="table-wrap">
+  <table>
+    <tr><th>检测</th><th>判据</th><th>阈值</th><th>说明</th></tr>
+    <tr><td>堵转</td><td>PWM ≥ 35% 但速度 &lt; 30mm/s</td><td>持续 400ms</td><td>轮子被卡住/顶住墙。再给下去电机就烧了</td></tr>
+    <tr><td>编码器反向</td><td>给正 PWM 却测到 &lt; −80mm/s</td><td>持续 250ms</td><td>接反了。不检测的话速度环会把 PWM 越推越大</td></tr>
+    <tr><td>编码器噪声</td><td>单拍速度 &gt; 2500mm/s</td><td>连续 3 拍</td><td>明显是干扰脉冲，不是真的在跑</td></tr>
+    <tr><td>超时</td><td>单次运行 &gt; 150s</td><td>—</td><td>兜底：卡在某个循环里也能自己停</td></tr>
+  </table>
+  </div>
+
+  <h2 id="fault">故障处理：先断电，再说话</h2>
+  <div class="code" data-src="s-fault" data-title="control.c · Fault()  第 71–98 行"></div>
+  <div class="warn">
+    <b>顺序不能反</b>
+    第一行就是 <code>Motor_HardOff()</code>。因为后面十几行全是串口打印，9600 波特率打 100 个字符要 100ms ——
+    这 100ms 里车还在以 400mm/s 往前冲，就是 40mm。而电机已经断电的话，40mm 只是滑行。
+    <b>所有"出错处理"的第一行都应该是"让危险停止"。</b>
+  </div>
+  <div class="table-wrap">
+  <table>
+    <tr><th>码</th><th>名字</th><th>触发</th><th>先查什么</th></tr>
+    <tr><td>1</td><td><code>USER</code></td><td>手动按键/命令停车</td><td>不用查</td></tr>
+    <tr><td>2</td><td><code>STALL</code></td><td>轮子转不动</td><td>是否顶住东西、电池电压、死区/DZ 设太大</td></tr>
+    <tr><td>3</td><td><code>ENC-DIR</code></td><td>编码器方向反</td><td><code>ENC_DIR_L/R</code> 是不是 +1</td></tr>
+    <tr><td>4</td><td><code>LOST</code></td><td>弧上丢线超时</td><td>阈值/探头高度/<code>LINE_WEIGHT_TH</code></td></tr>
+    <tr><td>5</td><td><code>NO-ARC</code></td><td>该进弧却没找到线</td><td>AIM 内收量、FW、航向精度</td></tr>
+    <tr><td>6</td><td><code>HEADING</code></td><td>航向误差 &gt; 100° 持续 0.5s</td><td>陀螺零偏、GYRO_DIR、是不是被手推了</td></tr>
+    <tr><td>7</td><td><code>TIMEOUT</code></td><td>单次运行超 150s</td><td>路线是不是没到点</td></tr>
+    <tr><td>8</td><td><code>ADC</code></td><td>灰度采样失败</td><td>探头供电、PA5 飞线</td></tr>
+    <tr><td>9</td><td><code>ENC-NOISE</code></td><td>编码器速度异常</td><td>IC 滤波、电机线是否和编码器线捆一起</td></tr>
+  </table>
+  </div>
+
+  <h2 id="hb">最后一道防线：心跳</h2>
+  <p><code>Control_Step()</code> 每跑完一次就调 <code>Sys_Heartbeat()</code>。1ms 定时器中断里检查：</p>
+  <div class="table-wrap">
+  <table>
+    <tr><th>情况</th><th>1ms 中断里的动作</th></tr>
+    <tr><td>距上次心跳 &lt; 60ms</td><td>正常</td></tr>
+    <tr><td>≥ 60ms</td><td>直接 <code>Motor_HardOff()</code>（拉低 STBY），不等人</td></tr>
+    <tr><td>程序彻底卡死（连中断都不进）</td><td>IWDG 约 1 秒后复位整个芯片</td></tr>
+  </table>
+  </div>
+  <p class="small muted">三道保护是递进的：<b>控制层的故障检测</b>（知道自己在出错）→ <b>心跳保护</b>（主循环卡了但中断还活）→ <b>看门狗</b>（连中断都死了）。任何一道单独都不够。</p>
+
+  <h2 id="write">你自己怎么写</h2>
+  <div class="steps">
+    <li><b>先只写空壳</b>：8 个状态 + <code>Enter()</code> + <code>Control_Step()</code> 里的 switch，每个分支只打印一行。烧进去，用串口命令验证状态能切换。</li>
+    <li><b>补采样</b>：把 <code>Encoder_Update</code>、<code>Gray_Update</code> 放进去，串口每 100ms 打印一次数据。确认数据是对的，再谈控制。</li>
+    <li><b>只做速度环</b>：给固定 <code>v_tgt</code>，不加转向（<code>ω=0</code>），架空看两个轮子能不能稳定在目标速度。</li>
+    <li><b>加航向</b>：固定 <code>yaw_ref = 0</code>，手推歪车，看它能不能自己回正。这一步不需要路线层。</li>
+    <li><b>接上路线层</b>：把 <code>Track_Step</code> 的输出接进来，先只跑题 1（一条直线）。</li>
+    <li><b>加安全</b>：最后补堵转/反向/噪声/超时，每加一个，用 <code>MT</code> 或手按住轮子验证它真的会触发。</li>
+    <li><b>加诊断</b>：把每一段的关键变量打到串口，格式化成一帧（就是 TEL 帧的样子）。调车时你会一直看它。</li>
+  </div>
+
+  <h2 id="exercise">填空练习</h2>
+  <p>下面这段是第 3、4 段的核心。把空补上（提示在注释里）：</p>
+  <div class="code" data-src="s-ex" data-title="练习：车速斜坡与差速分配"></div>
+  <details>
+    <summary>展开参考答案</summary>
+    <div class="code" data-src="s-ex-ans" data-title="参考答案"></div>
+    <p class="small muted">关键点：<code>dv</code> 由 <code>ACCEL_MMPS2 * dt</code> 得到；减速用 <code>dv * 1.5f</code>；
+    钳位时是 <code>s_tl -= s_tr</code> 而不是把 <code>s_tr</code> 直接清零。</p>
+  </details>
+
+  <h2 id="verify">怎么验证</h2>
+  <ul class="checks">
+    <li><input type="checkbox" id="v1"><label for="v1">上电后 OLED 显示 <code>IDLE</code>，两个轮子都不动</label></li>
+    <li><input type="checkbox" id="v2"><label for="v2">发 <code>GO</code>，串口打出倒计时/立即出现 <code>GO M1</code>，1 秒后车动</label></li>
+    <li><input type="checkbox" id="v3"><label for="v3">运行中按 KEY2，车立刻停并打印 <code>!! FAULT 1 USER</code></label></li>
+    <li><input type="checkbox" id="v4"><label for="v4">手按住轮子 0.5 秒，打印 <code>!! FAULT 2 STALL</code> 并断电（用手推轮子推不动 = STBY 已拉低）</label></li>
+    <li><input type="checkbox" id="v5"><label for="v5">架空运行，两轮速度跟随目标，<code>TEL:1</code> 的波形平滑无台阶</label></li>
+    <li><input type="checkbox" id="v6"><label for="v6">运行中拔掉蓝牙，车继续跑（蓝牙不是必需品）</label></li>
+    <li><input type="checkbox" id="v7"><label for="v7">故意把 <code>ENC_DIR_L</code> 改反，能触发 <code>FAULT 3 ENC-DIR</code></label></li>
+  </ul>
+
+  <h2 id="pit">踩过的坑</h2>
+  <div class="table-wrap">
+  <table>
+    <tr><th>现象</th><th>原因</th><th>对策</th></tr>
+    <tr><td>控制周期忽快忽慢，PID 抖</td><td>用了固定的 0.01 而不是实测 dt</td><td><code>dt = (now - last)*0.001f</code>，并限幅</td></tr>
+    <tr><td>发车瞬间车猛甩一下</td><td>PID 里残留上一段路的积分</td><td>切换转向方式时 <code>PID_Reset</code></td></tr>
+    <tr><td>弧上转得比预期急</td><td>只前进钳位写成了"把负值清零"</td><td>把负值减到另一侧，保持差值</td></tr>
+    <tr><td>60% 档时车往弧内切</td><td>前馈没按实际车速缩放</td><td><code>ArcFF</code> 里乘 <code>s_v/v_ref</code></td></tr>
+    <tr><td>停车后车还慢慢爬</td><td>目标设 0 但积分项没清</td><td>目标 &lt; 1 时 <code>PID_Reset</code> 并直接给 0</td></tr>
+    <tr><td>故障时车冲出去一小段</td><td>先打印再断电</td><td><code>Motor_HardOff()</code> 永远放第一行</td></tr>
+    <tr><td>待机一会儿再发车，车是歪的</td><td>空闲时也在积分航向</td><td><code>Pose_Update</code> 只在 ST_RUN 调用</td></tr>
+  </table>
+  </div>
+
+  <div class="card flat">
+    <h3 style="margin-top:0" id="sec7">下一步</h3>
+    <p class="small">控制层调完了，就该看界面和参数系统了：<a href="m-ui.html">OLED 界面与按键</a>、<a href="m-uart-params.html">蓝牙命令与 Flash 参数</a>。
+    如果车跑起来了但不稳，直接跳到 <a href="debug.html">调参与故障诊断</a>。</p>
+  </div>
+
+</div>
+</main>
+
+<script type="text/plain" id="s-enter">
+static void Enter(uint8_t st)
+{
+    s_state = st;
+    s_t_state = Sys_Millis();
+}
+
+static void ResetLoops(void)
+{
+    PID_Reset(&s_pid_head);
+    PID_Reset(&s_pid_line);
+    PID_Reset(&s_pid_l);
+    PID_Reset(&s_pid_r);
+    s_v = 0; s_tl = s_tr = 0; s_omega = 0;
+    s_stall_l = s_stall_r = s_wrong_l = s_wrong_r = 0;
+    s_head_bad = 0; s_noise = 0;
+    s_prev_steer = 0xFF;
+}
+</script>
+
+<script type="text/plain" id="s-sample">
+void Control_Step(void)
+{
+    uint32_t now = Sys_Millis();
+    float dt = (now - s_last_ms) * 0.001f;
+    float dl, dr, dyaw_enc, dyaw;
+
+    s_last_ms = now;
+    if (dt < 0.001f) dt = 0.001f;
+    if (dt > 0.05f)  dt = 0.05f;
+
+    /*---------- 采样 ----------*/
+    Encoder_Update(dt);
+    dl = Encoder_GetDL();
+    dr = Encoder_GetDR();
+    dyaw_enc = (dl - dr) / TRACK_W_MM;           /* 左轮走得多 = 右转 = 正 */
+
+    if (!Gray_Update() && s_state == ST_RUN) { Fault(F_ADC); Sys_Heartbeat(); return; }
+
+    if (s_state == ST_ARM || (s_state == ST_SPIN && s_spin_ph == 0))
+    {
+        Imu_BiasFeed();                             /* 静止时累计陀螺零偏 */
+        dyaw = 0;
+    }
+    else if (Imu_Ok())
+    {
+        float rate = Imu_ReadRate();
+        float enc_rate = dyaw_enc / dt;
+
+        /* 在线零偏: 直线段轮子不打滑, 编码器角速度可信. 车基本直行时,
+         * 陀螺和编码器之差就是残余零偏, 用 3s 时间常数慢慢跟踪 */
+        if (GYRO_ONLINE_BIAS && s_state == ST_RUN && s_steer == STEER_HEADING &&
+            Absf(enc_rate) < 0.15f && s_v > 100.0f)
+        {
+            s_gbias += (dt / 3.0f) * ((rate - enc_rate) - s_gbias);
+            s_gbias = Clampf(s_gbias, -0.02f, 0.02f);
+        }
+        rate -= s_gbias;
+        dyaw = rate * dt;
+        /* 陀螺方向已实测写死 (board.h GYRO_DIR), 不再运行中自动翻转 */
+        if (s_state != ST_RUN && !s_chk_cal) s_chk_ctrl += dyaw;
+    }
+    else
+    {
+        dyaw = dyaw_enc;                            /* 没有 MPU6050: 编码器算航向 */
+    }
+</script>
+
+<script type="text/plain" id="s-g1">
+    /*---------- 1. 路线状态机 ----------*/
+    {   /* 每段灰度统计 (诊断用): 8 路里最黑那一路的黑度, 记它的最大值和最小值 */
+        const float *bk = Gray_Black();
+        float bm = 0;
+        uint8_t i;
+        for (i = 0; i < GRAY_N; i++) if (bk[i] > bm) bm = bk[i];
+        if (bm > s_seg_bmax) s_seg_bmax = bm;
+        if (bm < s_seg_bmin) s_seg_bmin = bm;
+        if (Gray_Edge() > s_seg_emax) s_seg_emax = Gray_Edge();
+    }
+    Track_Step(Gray_OnLine(), Gray_AllWhite(), dt, &g);
+
+    if (g.fault) { Fault(g.fault == TRK_F_LOST ? F_LOST : F_NOARC); return; }
+</script>
+
+<script type="text/plain" id="s-g2">
+    /*---------- 2. 转向: 输出角速度 omega (rad/s, 右转为正) ----------*/
+    s_steer = g.steer;
+    if (s_steer != s_prev_steer) { PID_Reset(&s_pid_head); PID_Reset(&s_pid_line); }
+    s_prev_steer = s_steer;
+
+    s_pid_head.kp = g_par.hkp; s_pid_head.kd = g_par.hkd;
+    s_pid_line.kp = g_par.lkp; s_pid_line.kd = g_par.lkd;
+
+    if (s_steer == STEER_HEADING)
+    {
+        s_head_err = g.yaw_ref - ps->yaw;
+        /* 门控积分: 误差大时 ki=0 (积分冻结, 不清零), 回到 5 度以内才继续积 */
+        s_pid_head.ki = (Absf(s_head_err) < HEAD_I_GATE_DEG * 0.01745329f) ? HEAD_KI : 0.0f;
+        s_omega = PID_Update(&s_pid_head, s_head_err, dt);
+        s_head_bad = (Absf(s_head_err) > HEADING_ERR_MAX) ? (uint16_t)(s_head_bad + CONTROL_MS) : 0;
+        if (s_head_bad > 500) { Fault(F_HEADING); return; }
+    }
+    else if (s_steer == STEER_LINE)
+    {
+        s_head_err = 0;
+        s_omega = ArcFF(&g) + PID_Update(&s_pid_line, Gray_Pos(), dt);
+    }
+    else
+    {
+        /* 短暂没线: 保持上一拍的转向 (s_omega 不变) 继续找线, 和参考 A 的做法一样.
+         * 前馈只在上一拍还没转向时兜底 */
+        if (s_omega == 0.0f) s_omega = ArcFF(&g);
+    }
+    s_omega = Clampf(s_omega, -OMEGA_MAX, OMEGA_MAX);
+</script>
+
+<script type="text/plain" id="s-gate">
+        s_head_err = g.yaw_ref - ps->yaw;
+        /* 门控积分: 误差大时 ki=0 (积分冻结, 不清零), 回到 5 度以内才继续积 */
+        s_pid_head.ki = (Absf(s_head_err) < HEAD_I_GATE_DEG * 0.01745329f) ? HEAD_KI : 0.0f;
+        s_omega = PID_Update(&s_pid_head, s_head_err, dt);
+        s_head_bad = (Absf(s_head_err) > HEADING_ERR_MAX) ? (uint16_t)(s_head_bad + CONTROL_MS) : 0;
+        if (s_head_bad > 500) { Fault(F_HEADING); return; }
+</script>
+
+<script type="text/plain" id="s-arcff">
+static float ArcFF(const Guide_t *g)
+{
+    if (g->v_ref < 1.0f) return 0.0f;
+    return g->omega_ff * Clampf(s_v / g->v_ref, 0.0f, 2.0f);
+}
+</script>
+
+<script type="text/plain" id="s-g34">
+    /*---------- 3. 车速: 档位 + 加速度限制 ----------*/
+    v_tgt = Clampf(g.v_ref * (float)s_speed_pct / 100.0f, 0, V_ABS_MAX);
+    dv = ACCEL_MMPS2 * dt;
+    if (s_v < v_tgt - dv)      s_v += dv;
+    else if (s_v > v_tgt + dv) s_v -= dv * 1.5f;
+    else                       s_v = v_tgt;
+
+    /*---------- 4. 差速分配, 只许前进 ----------*/
+    s_tl = s_v + s_omega * W * 0.5f;
+    s_tr = s_v - s_omega * W * 0.5f;
+    if (s_tr < 0) { s_tl -= s_tr; s_tr = 0; }     /* 保持差值 = 原地绕右轮转 */
+    if (s_tl < 0) { s_tr -= s_tl; s_tl = 0; }
+    s_tl = Clampf(s_tl, 0, V_ABS_MAX);
+    s_tr = Clampf(s_tr, 0, V_ABS_MAX);
+</script>
+
+<script type="text/plain" id="s-clamp">
+    if (s_tr < 0) { s_tl -= s_tr; s_tr = 0; }     /* 保持差值 = 原地绕右轮转 */
+    if (s_tl < 0) { s_tr -= s_tl; s_tl = 0; }
+</script>
+
+<script type="text/plain" id="s-g5">
+    /*---------- 5. 速度环: 前馈 + PI ----------*/
+    s_pid_l.kp = s_pid_r.kp = g_par.skp;
+    s_pid_l.ki = s_pid_r.ki = g_par.ski;
+    s_pid_l.out_max = s_pid_r.out_max = g_par.pwm_lim;
+
+    if (s_tl > 1.0f) pl = g_par.sff * s_tl + PID_Update(&s_pid_l, s_tl - vl_meas, dt);
+    else { PID_Reset(&s_pid_l); pl = 0; }         /* 目标 0 就真给 0, 不让积分顶着 */
+    if (s_tr > 1.0f) pr = g_par.sff * s_tr + PID_Update(&s_pid_r, s_tr - vr_meas, dt);
+    else { PID_Reset(&s_pid_r); pr = 0; }
+
+    Motor_Set(pl, pr);                  /* 电机层再做 限幅/死区/斜率/禁反转 */
+</script>
+
+<script type="text/plain" id="s-g6">
+    /*---------- 6. 安全 ----------*/
+    {
+        float ol = Motor_GetOutL(), orr = Motor_GetOutR();
+
+        /* 堵转: PWM 不小却几乎不转 */
+        s_stall_l = (ol >= STALL_PWM && Absf(rvl) < STALL_SPEED) ? (uint16_t)(s_stall_l + CONTROL_MS) : 0;
+        s_stall_r = (orr >= STALL_PWM && Absf(rvr) < STALL_SPEED) ? (uint16_t)(s_stall_r + CONTROL_MS) : 0;
+        if (s_stall_l >= STALL_MS || s_stall_r >= STALL_MS) { Fault(F_STALL); return; }
+
+        /* 编码器方向反: 正 PWM 往后转 -> 速度环会越推越大, 必须马上停 */
+        s_wrong_l = (ol >= 20.0f && rvl < -80.0f) ? (uint16_t)(s_wrong_l + CONTROL_MS) : 0;
+        s_wrong_r = (orr >= 20.0f && rvr < -80.0f) ? (uint16_t)(s_wrong_r + CONTROL_MS) : 0;
+        if (s_wrong_l >= ENC_WRONG_MS || s_wrong_r >= ENC_WRONG_MS) { Fault(F_ENCDIR); return; }
+
+        if (Absf(rvl) > ENC_MAX_SPEED || Absf(rvr) > ENC_MAX_SPEED)
+        {
+            if (++s_noise >= 3) { Fault(F_ENCNOISE); return; }
+        }
+        else s_noise = 0;
+
+        if (Sys_Millis() - s_t_run0 > RUN_TIMEOUT_MS) { Fault(F_TIMEOUT); return; }
+    }
+</script>
+
+<script type="text/plain" id="s-fault">
+static void Fault(uint8_t f)
+{
+    /* 断电前先记下现场, 排查用: 哪个轮子给了多少 PWM, 实际测到多少速度/计数 */
+    int32_t pl = (int32_t)Motor_GetOutL(), pr = (int32_t)Motor_GetOutR();
+    int32_t vl = (int32_t)Encoder_GetRawVL(), vr = (int32_t)Encoder_GetRawVR();
+    int32_t cl = Encoder_GetTotalL(), cr = Encoder_GetTotalR();
+
+    Motor_HardOff();                    /* ★ 故障一律先断 STBY */
+    BT_Puts("\r\n   现场: PWM L="); BT_PutInt(pl);
+    BT_Puts("% R=");               BT_PutInt(pr);
+    BT_Puts("%  速度 L=");          BT_PutInt(vl);
+    BT_Puts(" R=");                BT_PutInt(vr);
+    BT_Puts("mm/s  累计计数 L=");   BT_PutInt(cl);
+    BT_Puts(" R=");                BT_PutInt(cr);
+    BT_Puts("  航向源=");
+    BT_Puts(Imu_Ok() ? "MPU6050" : "编码器");
+    ResetLoops();
+    s_fault = f;
+    if (s_state == ST_RUN) s_run_ms = Sys_Millis() - s_t_run0;
+    Enter(ST_FAULT);
+    Led_Event(LED_EV_FAULT);
+    UI_Prompt(1000);
+    BT_Puts("\r\n!! FAULT ");
+    BT_PutInt(f);
+    BT_Puts(" ");
+    BT_Puts(Control_FaultName(f));
+    BT_Puts("  (KEY2 / GO 重新发车)\r\n");
+}
+</script>
+
+<script type="text/plain" id="s-ex">
+    /*---------- 3. 车速: 档位 + 加速度限制 ----------*/
+    v_tgt = Clampf(g.v_ref * (float)s_speed_pct / 100.0f, 0, V_ABS_MAX);
+    dv = ______ * dt;                       /* 每拍允许变化多少 mm/s */
+    if (s_v < v_tgt - dv)      s_v += dv;
+    else if (s_v > v_tgt + dv) s_v -= dv * ______;   /* 减速比加速快多少倍 */
+    else                       s_v = v_tgt;
+
+    /*---------- 4. 差速分配, 只许前进 ----------*/
+    s_tl = s_v + s_omega * W * ______;
+    s_tr = s_v - s_omega * W * ______;
+    if (s_tr < 0) { ______; s_tr = 0; }     /* 把负的那部分转移到另一个轮子 */
+</script>
+
+<script type="text/plain" id="s-ex-ans">
+    /*---------- 3. 车速: 档位 + 加速度限制 ----------*/
+    v_tgt = Clampf(g.v_ref * (float)s_speed_pct / 100.0f, 0, V_ABS_MAX);
+    dv = ACCEL_MMPS2 * dt;                       /* 每拍允许变化多少 mm/s */
+    if (s_v < v_tgt - dv)      s_v += dv;
+    else if (s_v > v_tgt + dv) s_v -= dv * 1.5f; /* 减速比加速快 1.5 倍 */
+    else                       s_v = v_tgt;
+
+    /*---------- 4. 差速分配, 只许前进 ----------*/
+    s_tl = s_v + s_omega * W * 0.5f;
+    s_tr = s_v - s_omega * W * 0.5f;
+    if (s_tr < 0) { s_tl -= s_tr; s_tr = 0; }     /* 把负的那部分转移到另一个轮子 */
+</script>
+
+<script src="assets/app.js"></script>
+<script>
+(function () {
+  var $ = Site.$, $$ = Site.$$;
+
+  /* ---------- 状态图 ---------- */
+  (function () {
+    var cv = document.getElementById("stCv");
+    if (!cv) return;
+    var ctx = cv.getContext("2d");
+    var st = [
+      { n: "IDLE", x: 0.10, y: 0.22 },
+      { n: "CAL", x: 0.10, y: 0.72 },
+      { n: "ARM", x: 0.34, y: 0.22 },
+      { n: "RUN", x: 0.58, y: 0.22 },
+      { n: "DONE", x: 0.82, y: 0.22 },
+      { n: "FAULT", x: 0.58, y: 0.72 },
+      { n: "TEST", x: 0.34, y: 0.72 },
+      { n: "SPIN", x: 0.10, y: 0.47 }
+    ];
+    function render() {
+      var dpr = window.devicePixelRatio || 1;
+      var W = cv.clientWidth, H = +cv.getAttribute("data-h") || 260;
+      cv.width = W * dpr; cv.height = H * dpr; cv.style.height = H + "px";
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, W, H);
+      var pts = {};
+      st.forEach(function (s) { pts[s.n] = [s.x * W, s.y * H]; });
+
+      function box(n, main) {
+        var p = pts[n], w = 74, h = 30;
+        ctx.beginPath();
+        ctx.roundRect ? ctx.roundRect(p[0] - w / 2, p[1] - h / 2, w, h, 8) : ctx.rect(p[0] - w / 2, p[1] - h / 2, w, h);
+        ctx.fillStyle = main ? "#12303f" : "#151d29";
+        ctx.fill();
+        ctx.strokeStyle = main ? "#38bdf8" : "#2f3d55";
+        ctx.lineWidth = main ? 1.6 : 1;
+        ctx.stroke();
+        ctx.fillStyle = main ? "#dff3ff" : "#93a7c2";
+        ctx.font = "12px Consolas,monospace";
+        ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.fillText(n, p[0], p[1]);
+      }
+      function arrow(a, b, dash, label) {
+        var A = pts[a], B = pts[b];
+        var dx = B[0] - A[0], dy = B[1] - A[1];
+        var len = Math.hypot(dx, dy) || 1;
+        var ux = dx / len, uy = dy / len;
+        var x1 = A[0] + ux * 42, y1 = A[1] + uy * 20;
+        var x2 = B[0] - ux * 42, y2 = B[1] - uy * 20;
+        ctx.strokeStyle = dash ? "rgba(251,113,133,.6)" : "rgba(56,189,248,.5)";
+        ctx.lineWidth = 1.3;
+        ctx.setLineDash(dash ? [4, 4] : []);
+        ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+        ctx.setLineDash([]);
+        var a2 = Math.atan2(y2 - y1, x2 - x1);
+        ctx.beginPath();
+        ctx.moveTo(x2, y2);
+        ctx.lineTo(x2 - 8 * Math.cos(a2 - 0.4), y2 - 8 * Math.sin(a2 - 0.4));
+        ctx.lineTo(x2 - 8 * Math.cos(a2 + 0.4), y2 - 8 * Math.sin(a2 + 0.4));
+        ctx.closePath();
+        ctx.fillStyle = dash ? "rgba(251,113,133,.8)" : "rgba(56,189,248,.8)";
+        ctx.fill();
+        if (label) {
+          ctx.fillStyle = "#6c7f9a"; ctx.font = "10px Consolas,monospace";
+          ctx.textAlign = "center";
+          ctx.fillText(label, (x1 + x2) / 2, (y1 + y2) / 2 - 5);
+        }
+      }
+      arrow("IDLE", "ARM", false, "GO");
+      arrow("ARM", "RUN", false, "1s");
+      arrow("RUN", "DONE", false, "到点");
+      arrow("RUN", "FAULT", true, "异常");
+      arrow("FAULT", "IDLE", true, "GO");
+      arrow("IDLE", "CAL", true, "CAL");
+      arrow("CAL", "IDLE", true, "4s");
+      arrow("IDLE", "SPIN", true);
+      arrow("IDLE", "TEST", true);
+      arrow("DONE", "IDLE", true, "1.5s");
+      st.forEach(function (s) { box(s.n, s.n === "RUN"); });
+    }
+    render();
+    var ro = window.ResizeObserver ? new ResizeObserver(render) : null;
+    if (ro) ro.observe(cv); else window.addEventListener("resize", render);
+  })();
+
+  /* ---------- 流水线单步 ---------- */
+  var STEP = [
+    { v: "gray_pos = −11.4mm\ng.steer = LINE\ng.v_ref = 300", note: "路线层说：这一段是圆弧，速度 300，看线走" },
+    { v: "s_omega = 0.42 rad/s", note: "循线 PD（+曲率前馈）算出该以多快的角速度转" },
+    { v: "v_tgt = 180, s_v = 172", note: "速度档 60%：300×0.6=180；斜坡让 s_v 还没追上" },
+    { v: "s_tl = 196, s_tr = 148", note: "172 ± 0.42×56.25；不触钳位（都为正）" },
+    { v: "pl = 19%, pr = 15%", note: "前馈 0.075×196=14.7，PI 再补 4.3" },
+    { v: "无故障，Motor_Set(19, 15)", note: "安全检测全过，写进 TIM1 的 CCR" }
+  ];
+  var cur = -1;
+  function paint() {
+    $$(".pipe").forEach(function (el) {
+      var i = +el.getAttribute("data-i");
+      el.style.borderColor = i === cur ? "var(--acc)" : "";
+      el.style.background = i === cur ? "rgba(56,189,248,.09)" : "";
+      el.style.opacity = i <= cur ? 1 : .45;
+    });
+    $$("#pipeTb tr[data-r]").forEach(function (tr) {
+      var i = +tr.getAttribute("data-r");
+      var show = i <= cur;
+      tr.style.opacity = show ? 1 : .3;
+      if (i === cur) {
+        tr.querySelectorAll("td")[2].textContent = STEP[i].v.split("\n")[0].replace(/^[a-zA-Z_. ]+= /, "").slice(0, 22);
+      }
+    });
+    var out = $("#pipeNote");
+    if (!out) {
+      out = document.createElement("div");
+      out.id = "pipeNote"; out.className = "out";
+      $("#pipeTb").parentNode.parentNode.insertBefore(out, $("#pipeTb").parentNode.nextSibling);
+    }
+    out.innerHTML = cur < 0
+      ? "点「下一步」开始：每点一次推进一拍流水线中的一个阶段。"
+      : "<b>阶段 " + (cur + 1) + "/6</b> · " + STEP[cur].note + "<br><code>" + STEP[cur].v.replace(/\n/g, "&nbsp;&nbsp;|&nbsp;&nbsp;") + "</code>";
+  }
+  $("#pNext").onclick = function () { cur = (cur + 1) % 6; paint(); };
+  $("#pReset").onclick = function () { cur = -1; paint(); };
+  paint();
+
+  /* ---------- 差速分配 ---------- */
+  (function () {
+    var W = 112.5;
+    function calc() {
+      var v = +$("#dv").value, w = +$("#dw").value;
+      var tl = v + w * W / 2, tr = v - w * W / 2;
+      var tl2 = tl, tr2 = tr;
+      if (tr2 < 0) { tl2 -= tr2; tr2 = 0; }
+      if (tl2 < 0) { tr2 -= tl2; tl2 = 0; }
+      var R = Math.abs(w) > 1e-3 ? v / w : Infinity;
+      return { v: v, w: w, tl: tl, tr: tr, tl2: tl2, tr2: tr2, R: R };
+    }
+    function draw() {
+      var d = calc();
+      var cv = document.getElementById("diffCv");
+      if (!cv) return;
+      var ctx = cv.getContext("2d");
+      var dpr = window.devicePixelRatio || 1;
+      var W2 = cv.clientWidth, H = +cv.getAttribute("data-h") || 300;
+      cv.width = W2 * dpr; cv.height = H * dpr; cv.style.height = H + "px";
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, W2, H);
+
+      var maxV = 600;
+      var bx = 60, by = 40, bw = Math.min(360, W2 - 120), bh = 190;
+      // 坐标轴
+      ctx.strokeStyle = "#2a3648"; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(bx, by); ctx.lineTo(bx, by + bh); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(bx, by + bh); ctx.lineTo(bx + bw + 40, by + bh); ctx.stroke();
+      ctx.fillStyle = "#5d7189"; ctx.font = "10px Consolas,monospace"; ctx.textAlign = "left";
+      ctx.fillText("mm/s", bx - 38, by + 8);
+      ctx.fillText("0", bx - 12, by + bh + 12);
+      ctx.fillText(String(maxV), bx + bw - 8, by + bh + 12);
+      ctx.fillStyle = "#93a7c2";
+      ctx.fillText("左轮", bx + 4, by + bh + 28);
+      ctx.fillText("右轮", bx + 4, by + bh + 44);
+
+      function bar(y, val, val2, color) {
+        var h1 = (val / maxV) * bh;
+        var h2 = (Math.max(val2, 0) / maxV) * bh;
+        // 钳位前（淡）
+        ctx.fillStyle = "rgba(52,211,153,.25)";
+        ctx.fillRect(bx + 40, y + bh - h1, 46, h1);
+        // 钳位后（实）
+        ctx.fillStyle = color;
+        ctx.fillRect(bx + 96, y + bh - h2, 46, h2);
+        // 负值画在轴下方
+        if (val < 0) {
+          ctx.fillStyle = "rgba(251,113,133,.5)";
+          ctx.fillRect(bx + 40, y + bh, 46, Math.min(40, -val / maxV * bh));
+        }
+        ctx.fillStyle = "#cfe0f5"; ctx.font = "11px Consolas,monospace"; ctx.textAlign = "left";
+        ctx.fillText(val.toFixed(0), bx + 150, y + bh - h1 + 4);
+        ctx.fillText("→ " + Math.max(val2, 0).toFixed(0), bx + 190, y + bh - h2 + 4);
+      }
+      bar(by, d.tl, d.tl2, "#38bdf8");
+      bar(by + 60, d.tr, d.tr2, "#38bdf8");
+
+      // 转弯圆
+      var cx = bx + bw + 90, cy = by + bh / 2, scale = 0.16;
+      var Rr = isFinite(d.R) ? Math.min(Math.abs(d.R) * scale, 90) : 0;
+      ctx.strokeStyle = isFinite(d.R) && Math.abs(d.R) > 1 ? "rgba(159,176,200,.35)" : "#2a3648";
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      if (Rr > 0) ctx.arc(cx, cy, Rr, 0, Math.PI * 2); else ctx.arc(cx, cy, 2, 0, Math.PI * 2);
+      ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle = "#38bdf8";
+      ctx.beginPath(); ctx.arc(cx, cy, 3, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#6c7f9a"; ctx.font = "10.5px Consolas,monospace"; ctx.textAlign = "center";
+      ctx.fillText(isFinite(d.R) ? "R = " + d.R.toFixed(0) + " mm" : "R = ∞", cx, cy + 108);
+      if (Rr > 0) {
+        ctx.beginPath(); ctx.arc(cx, cy, Rr, -Math.PI / 2, Math.PI / 2);
+        ctx.strokeStyle = "rgba(56,189,248,.5)"; ctx.stroke();
+      }
+
+      var clamped = d.tr < 0 || d.tl < 0;
+      $("#diffOut").innerHTML =
+        "分配：vl = " + d.tl.toFixed(1) + " , vr = " + d.tr.toFixed(1) + " mm/s" +
+        (clamped ? "　<b style='color:var(--warn)'>触发只前进钳位</b> → " + d.tl2.toFixed(1) + " / " + d.tr2.toFixed(1) : "　（未触发钳位）") +
+        "<br>转弯半径 R = v/ω = " + (isFinite(d.R) ? Math.abs(d.R).toFixed(0) + " mm" : "∞（直线）") +
+        "　·　内外轮差 = " + Math.abs(d.tl2 - d.tr2).toFixed(0) + " mm/s";
+    }
+    Site.bindRanges ? Site.bindRanges() : null;
+    ["dv", "dw"].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el) el.addEventListener("input", draw);
+    });
+    draw();
+    var ro = window.ResizeObserver ? new ResizeObserver(draw) : null;
+    if (ro) ro.observe(document.getElementById("diffCv"));
+  })();
+})();
+</script>
+</body>
+</html>

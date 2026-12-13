@@ -1,0 +1,852 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>硬件接线与电源 · 循迹小车拆解</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="hardware">
+<div id="sidebar"></div>
+<button id="mobileBtn">☰</button>
+<div id="toc"></div>
+
+<main id="main">
+<div class="wrap">
+
+  <div class="topbar">
+    <div class="crumb">第一步 / 03 · <b>全局</b></div>
+    <div class="spacer"></div>
+    <span class="pill">board.h</span><span class="pill gray">电源树</span><span class="pill gray">飞线</span>
+  </div>
+
+  <h1>硬件接线与电源</h1>
+  <p class="muted">这一页不讲算法。它回答一个更基础的问题：这根线为什么插在这个脚上，插错了会先烧哪一颗。</p>
+
+  <div class="card">
+    <h2 id="need" style="margin-top:0">1. 它到底要解决什么</h2>
+    <p>硬件这一层要做的事只有三件：把 <b>30 多根线</b>对应到确定的引脚、把 <b>12V 变成三档电压</b>送到该去的地方、
+      让 <b>插错/接反/少接</b>的时候第一颗烧掉的不是 MCU。前两件靠一张表，第三件靠顺序和检查。</p>
+
+    <div class="table-wrap">
+    <table>
+      <tr><th>约束</th><th>为什么</th><th>项目里的对策</th></tr>
+      <tr><td>引脚散落在 7 个 .c 文件里</td><td>改一根线要找 7 个地方，漏一个就是"能编译、不工作"</td><td>全部宏集中在 <code>User/Hardware/board.h</code>，.c 里只出现宏名</td></tr>
+      <tr><td>载板网表漏了灰度 OUT</td><td><code>GRAY_OUT</code> 只连到 H3.3，没进 MCU，程序永远读到全白，而且<b>不报错</b></td><td>飞线 H3.3 → PA5，并在 board.h 里用 ★ 标出来</td></tr>
+      <tr><td>TB6612 的 VM 是 12V，逻辑 VCC 是 3V3</td><td>两个都叫"电源"，插错一次 12V 就进 MCU</td><td>接插件按丝印区分、上电前先量电压、先断电池再插线</td></tr>
+      <tr><td>编码器是 5V 供电的模块</td><td>霍尔输出被上拉到它的 VCC，5V 供电 = 5V 打进 3.3V 的 GPIO</td><td>编码器 VCC 接 <b>3V3</b>（U1.5 / U2.5），板上已布好，别自己改</td></tr>
+      <tr><td>电池 12V 反接或短路</td><td>反接烧板，短路烧线</td><td>F3 保险丝 + SW6 总开关 + 上电前 5 查</td></tr>
+    </table>
+    </div>
+  </div>
+
+  <h2 id="power">2. 原理：一棵电源树，三档电压</h2>
+  <p>整车的电只有<b>一个来源</b>：U8 上的 12V 电池。之后分两路：一路原样给 TB6612 的 VM（电机要的就是 12V），
+    另一路降压到 5V，再从 5V 降到 3.3V。所有 GND 最后汇到一个点 —— 这叫<b>共地</b>，不共地的两块板之间信号电平没有共同参考。</p>
+
+  <div class="out" style="margin:14px 0">
+12V 电池 (U8.1) ─ F3 保险 ─ SW6 总开关 ─┬─ TB6612 VM (U7.1)          ← 12V，只给电机
+                                        │
+                                        └─ U5 MP1584 ─ 5V ─┬─ 灰度模块 (H3.2)
+                                                          ├─ nano 板 5V (H4.2 / H6.19)
+                                                          └─ U6 AMS1117 ─ 3V3 ─┬─ OLED (H1.2)
+                                                                               ├─ 蓝牙 (H2.1)
+                                                                               ├─ MPU6050 (1.1)
+                                                                               ├─ 编码器 (U1.5 / U2.5)
+                                                                               └─ TB6612 逻辑 VCC (U7.2)
+GND：电池负极、两块板、所有模块 全部共地
+</div>
+
+  <div class="fig">
+    <canvas id="pwrCv" data-h="330"></canvas>
+    <div class="cap">电源树 · 点下面的按钮高亮某一档电压去了哪些地方</div>
+  </div>
+
+  <div class="btnrow" id="railBtns">
+    <button class="btn primary" data-r="all">全部</button>
+    <button class="btn" data-r="12">只看 12V</button>
+    <button class="btn" data-r="5">只看 5V</button>
+    <button class="btn" data-r="3">只看 3V3</button>
+  </div>
+  <div class="out" id="railOut"></div>
+
+  <div class="note">
+    <b>为什么编码器必须 3V3，不能图省事接 5V</b>
+    编码器里是霍尔开关，输出是<b>开漏</b>：它自己不会输出高电平，高电平是上拉电阻"拉"出来的，而上拉电阻接的是模块的 VCC。
+    所以 VCC 接 5V，A/B 两根线的电平就是 5V。MCU 的 IO 供电是 3.3V，5V 打进来会顺着 IO 的 ESD 二极管往 3.3V 轨灌电流 ——
+    轻则编码器计数乱跳，重则把 3.3V 轨抬起来，整块板一起复位。
+    板上把 U1.5 / U2.5 直接布到 3V3，就是为了从物理上断掉这个可能。
+    而且这<b>不省电</b>：编码器电流本来就几十毫安，接 5V 只是把这几十毫安从 5V 轨挪走，省的功耗约等于 0，风险却是实打实的。
+  </div>
+
+  <h2 id="pin">3. 细节拆解</h2>
+
+  <h3 id="sec1">3.1 引脚总表：27 根真的被程序配置，4 根从不碰</h3>
+  <p>板子丝印一共引出 31 个引脚。其中 <b>27 个</b>被本工程实际配置成某个外设或 IO，
+    另外 4 个（PA11/PA12 = USB1 烧录口，PA13/PA14 = SWD）程序一行都不写 —— 写了就下不进程序。
+    点表格里的任意一行，下面会显示这个脚在 <code>board.h</code> 里的宏、在哪个函数里初始化、配成了什么模式。</p>
+
+  <p class="small muted">下面的"模式值"是 <code>CFGLR</code>/<code>CFGHR</code> 里那 4 位的二进制：bit1:0 = MODE（输出速度/输入模式），
+    bit3:2 = CNF（推挽/开漏/复用/模拟）。库函数 <code>GPIO_Init()</code> 就是把你给的 <code>GPIO_Mode</code> 翻译成这 4 位。</p>
+
+  <div class="btnrow" id="pinFilter">
+    <button class="btn primary" data-g="all">全部 31</button>
+    <button class="btn" data-g="motor">电机 7</button>
+    <button class="btn" data-g="enc">编码器 4</button>
+    <button class="btn" data-g="gray">灰度 4</button>
+    <button class="btn" data-g="oled">OLED 2</button>
+    <button class="btn" data-g="bt">蓝牙 2</button>
+    <button class="btn" data-g="key">按键 4</button>
+    <button class="btn" data-g="misc">LED / 陀螺 4</button>
+    <button class="btn" data-g="pwr">烧录 / 调试 4</button>
+  </div>
+
+  <div class="table-wrap">
+  <table id="pinTable">
+    <thead>
+    <tr><th>引脚</th><th>功能</th><th>定时器 / 外设</th><th>方向</th><th>说明</th></tr>
+    </thead>
+    <tbody>
+    <tr data-g="enc" data-pin="PA0"><td>PA0</td><td>右编码器 A</td><td>TIM2_CH1</td><td>输入</td><td>U2.3，编码器模式 TI12</td></tr>
+    <tr data-g="enc" data-pin="PA1"><td>PA1</td><td>右编码器 B</td><td>TIM2_CH2</td><td>输入</td><td>U2.4</td></tr>
+    <tr data-g="bt" data-pin="PA2"><td>PA2</td><td>蓝牙 RXD</td><td>USART2_TX</td><td>输出</td><td>H2.4，9600 8N1；名字是模块的 RXD，方向是 MCU 的 TX</td></tr>
+    <tr data-g="bt" data-pin="PA3"><td>PA3</td><td>蓝牙 TXD</td><td>USART2_RX</td><td>输入</td><td>H2.3，接模块 TXD（交叉）</td></tr>
+    <tr data-g="motor" data-pin="PA4"><td>PA4</td><td>TB6612 BIN1</td><td>GPIO</td><td>输出</td><td>U7.12；参考平衡车用的是 PA11，载板已改到 PA4</td></tr>
+    <tr data-g="gray" data-pin="PA5"><td>PA5</td><td>灰度 OUT</td><td>ADC1_IN5</td><td>模拟输入</td><td><b>飞线</b>：H3.3 → PA5（H6.11）</td></tr>
+    <tr data-g="enc" data-pin="PA6"><td>PA6</td><td>左编码器 A</td><td>TIM3_CH1</td><td>输入</td><td>U1.4</td></tr>
+    <tr data-g="enc" data-pin="PA7"><td>PA7</td><td>左编码器 B</td><td>TIM3_CH2</td><td>输入</td><td>U1.3</td></tr>
+    <tr data-g="motor" data-pin="PA8"><td>PA8</td><td>TB6612 PWMA</td><td>TIM1_CH1</td><td>复用输出</td><td>U7.16，左电机，20kHz</td></tr>
+    <tr data-g="motor" data-pin="PA9"><td>PA9</td><td>TB6612 PWMB</td><td>TIM1_CH2</td><td>复用输出</td><td>U7.10，右电机</td></tr>
+    <tr data-g="motor" data-pin="PA10"><td>PA10</td><td>TB6612 BIN2</td><td>GPIO</td><td>输出</td><td>U7.11</td></tr>
+    <tr data-g="pwr" data-pin="PA11"><td>PA11</td><td>USB1 D−</td><td>USB</td><td>不配置</td><td>烧录口。接线会影响下载，程序从不配置</td></tr>
+    <tr data-g="pwr" data-pin="PA12"><td>PA12</td><td>USB1 D+</td><td>USB</td><td>不配置</td><td>同上</td></tr>
+    <tr data-g="pwr" data-pin="PA13"><td>PA13</td><td>SWDIO</td><td>SWD</td><td>不配置</td><td>调试口</td></tr>
+    <tr data-g="pwr" data-pin="PA14"><td>PA14</td><td>SWCLK</td><td>SWD</td><td>不配置</td><td>调试口</td></tr>
+    <tr data-g="key" data-pin="PA15"><td>PA15</td><td>KEY4 (SW5)</td><td>GPIO</td><td>输入</td><td>短按切屏 / 长按灰度校准。<b>按键接 GND，只能做输入</b></td></tr>
+    <tr data-g="misc" data-pin="PB0"><td>PB0</td><td>LED1</td><td>GPIO</td><td>输出</td><td>R1 1kΩ 串 LED 到 GND，高电平亮</td></tr>
+    <tr data-g="gray" data-pin="PB3"><td>PB3</td><td>灰度 AD0</td><td>GPIO</td><td>输出</td><td>H3.7，给 4051 选通道</td></tr>
+    <tr data-g="gray" data-pin="PB4"><td>PB4</td><td>灰度 AD1</td><td>GPIO</td><td>输出</td><td>H3.6</td></tr>
+    <tr data-g="gray" data-pin="PB5"><td>PB5</td><td>灰度 AD2</td><td>GPIO</td><td>输出</td><td>H3.5；H3.4 = EN 已接 GND，常使能</td></tr>
+    <tr data-g="misc" data-pin="PB6"><td>PB6</td><td>MPU6050 SCL</td><td>软件 I2C</td><td>输出</td><td>模块 1.3</td></tr>
+    <tr data-g="misc" data-pin="PB7"><td>PB7</td><td>MPU6050 SDA</td><td>软件 I2C</td><td>双向</td><td>模块 1.4，开漏</td></tr>
+    <tr data-g="key" data-pin="PB8"><td>PB8</td><td>KEY1 (SW2)</td><td>GPIO</td><td>输入</td><td>模式 1→4</td></tr>
+    <tr data-g="key" data-pin="PB9"><td>PB9</td><td>KEY2 (SW3)</td><td>GPIO</td><td>输入</td><td>发车 / 停车</td></tr>
+    <tr data-g="oled" data-pin="PB10"><td>PB10</td><td>OLED SDA</td><td>软件 I2C</td><td>双向</td><td>H1.4，开漏</td></tr>
+    <tr data-g="oled" data-pin="PB11"><td>PB11</td><td>OLED SCL</td><td>软件 I2C</td><td>输出</td><td>H1.3，推挽</td></tr>
+    <tr data-g="key" data-pin="PB12"><td>PB12</td><td>KEY3 (SW4)</td><td>GPIO</td><td>输入</td><td>速度档 60%→140%</td></tr>
+    <tr data-g="motor" data-pin="PB13"><td>PB13</td><td>TB6612 AIN1</td><td>GPIO</td><td>输出</td><td>U7.15，左轮方向</td></tr>
+    <tr data-g="motor" data-pin="PB14"><td>PB14</td><td>TB6612 AIN2</td><td>GPIO</td><td>输出</td><td>U7.14</td></tr>
+    <tr data-g="motor" data-pin="PB15"><td>PB15</td><td>TB6612 STBY</td><td>GPIO</td><td>输出</td><td>U7.13，高电平使能；<b>上电第一个变低的脚</b></td></tr>
+    <tr data-g="misc" data-pin="PC13"><td>PC13</td><td>MPU6050 INT</td><td>GPIO</td><td>输入</td><td>模块 1.8，程序不用，配成上拉防悬空</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="card flat" id="pinDetail">
+    <p style="margin:0 0 4px"><b>点上面任意一行</b></p>
+    <p class="small muted" style="margin:0">这里会显示：board.h 里的宏名 → 在哪个 .c 的第几行初始化 → 配成了什么模式 → 那 4 位寄存器值是多少 → 要注意什么。</p>
+  </div>
+
+  <h3 id="sec2">3.2 六组外部接线</h3>
+  <p>载板内部已经布好了，外部只需要接 <b>6 组线 + 1 根飞线</b>。插之前先用万用表蜂鸣档核对 GND / 5V / 3V3 的顺序 ——
+    排针的丝印在背面、插头在正面的时候，人眼很容易把顺序看反。</p>
+
+  <div class="table-wrap">
+  <table>
+    <tr><th>连接器</th><th>外部模块</th><th>线数</th><th>备注</th></tr>
+    <tr><td>H3</td><td>感为 8 路灰度（74HC4051 模拟版）</td><td>7P</td><td>模块第 8 脚 ERR 悬空</td></tr>
+    <tr><td>H1</td><td>0.96″ OLED SSD1306</td><td>4P</td><td>软件 I2C，SDA/SCL 插反可自动识别</td></tr>
+    <tr><td>H2</td><td>蓝牙串口模块</td><td>4P</td><td>9600 8N1，TX/RX 交叉</td></tr>
+    <tr><td>U1</td><td>左轮 MG513P30 + 编码器</td><td>6P</td><td>1/6 脚是大电流电机线</td></tr>
+    <tr><td>U2</td><td>右轮 MG513P30 + 编码器</td><td>6P</td><td>右轮 A/B 相序与左轮相反</td></tr>
+    <tr><td>U8</td><td>12V 电池</td><td>2P</td><td>经 F3 保险、SW6 总开关</td></tr>
+    <tr><td>H8 / H9</td><td>电机扩展 / TB6612 信号测试</td><td>8P / 8P</td><td>与 U1/U2 并联或纯测试，比赛不接</td></tr>
+  </table>
+  </div>
+
+  <div class="grid g2">
+    <div class="card flat">
+      <h3 style="margin-top:0" id="sec3">H3 · 灰度 7P</h3>
+      <div class="table-wrap">
+      <table>
+        <tr><th>脚</th><th>信号</th><th>去向</th></tr>
+        <tr><td>1</td><td>GND</td><td>模块 GND</td></tr>
+        <tr><td>2</td><td>+5V</td><td>模块 +5V</td></tr>
+        <tr><td>3</td><td>OUT</td><td><b>飞线 → PA5（H6.11）</b></td></tr>
+        <tr><td>4</td><td>EN</td><td>接 GND，常使能</td></tr>
+        <tr><td>5</td><td>AD2</td><td>PB5</td></tr>
+        <tr><td>6</td><td>AD1</td><td>PB4</td></tr>
+        <tr><td>7</td><td>AD0</td><td>PB3</td></tr>
+      </table>
+      </div>
+      <p class="small muted">模块 8P 丝印从 GND 端数：GND +5V OUT EN AD2 AD1 AD0 ERR。ERR 不接。</p>
+    </div>
+
+    <div class="card flat">
+      <h3 style="margin-top:0" id="sec4">H1 · OLED 4P</h3>
+      <div class="table-wrap">
+      <table>
+        <tr><th>脚</th><th>信号</th><th>去向</th></tr>
+        <tr><td>1</td><td>GND</td><td>模块 GND</td></tr>
+        <tr><td>2</td><td>3V3</td><td>模块 VCC</td></tr>
+        <tr><td>3</td><td>SCL</td><td>PB11</td></tr>
+        <tr><td>4</td><td>SDA</td><td>PB10</td></tr>
+      </table>
+      </div>
+      <p class="small muted">SCL 在 3 脚、SDA 在 4 脚；模块排针常是 VCC GND SCL SDA 四根，顺序不一样，看丝印。</p>
+    </div>
+
+    <div class="card flat">
+      <h3 style="margin-top:0" id="sec5">H2 · 蓝牙 4P</h3>
+      <div class="table-wrap">
+      <table>
+        <tr><th>脚</th><th>信号</th><th>去向</th></tr>
+        <tr><td>1</td><td>3V3</td><td>模块 VCC</td></tr>
+        <tr><td>2</td><td>GND</td><td>模块 GND</td></tr>
+        <tr><td>3</td><td>TXD</td><td>PA3（MCU RX）</td></tr>
+        <tr><td>4</td><td>RXD</td><td>PA2（MCU TX）</td></tr>
+      </table>
+      </div>
+      <p class="small muted">交叉：模块发 → MCU 收（PA3），模块收 ← MCU 发（PA2）。这里 1、2 脚的电源顺序和 H1 相反。</p>
+    </div>
+
+    <div class="card flat">
+      <h3 style="margin-top:0" id="sec6">U1 · 左电机 + 编码器 6P</h3>
+      <div class="table-wrap">
+      <table>
+        <tr><th>脚</th><th>信号</th><th>去向</th></tr>
+        <tr><td>1</td><td>LEFT+</td><td>U7.4 / H8.4（粗红线）</td></tr>
+        <tr><td>2</td><td>GND</td><td>编码器 GND</td></tr>
+        <tr><td>3</td><td>B</td><td>PA7（TIM3_CH2）</td></tr>
+        <tr><td>4</td><td>A</td><td>PA6（TIM3_CH1）</td></tr>
+        <tr><td>5</td><td>3V3</td><td>编码器 VCC（<b>不是 5V</b>）</td></tr>
+        <tr><td>6</td><td>LEFT−</td><td>U7.5 / H8.5（粗黑线）</td></tr>
+      </table>
+      </div>
+    </div>
+
+    <div class="card flat">
+      <h3 style="margin-top:0" id="sec7">U2 · 右电机 + 编码器 6P</h3>
+      <div class="table-wrap">
+      <table>
+        <tr><th>脚</th><th>信号</th><th>去向</th></tr>
+        <tr><td>1</td><td>RIGHT+</td><td>U7.6 / H8.6（粗红线）</td></tr>
+        <tr><td>2</td><td>GND</td><td>编码器 GND</td></tr>
+        <tr><td>3</td><td>A</td><td>PA0（TIM2_CH1）</td></tr>
+        <tr><td>4</td><td>B</td><td>PA1（TIM2_CH2）</td></tr>
+        <tr><td>5</td><td>3V3</td><td>编码器 VCC（<b>不是 5V</b>）</td></tr>
+        <tr><td>6</td><td>RIGHT−</td><td>U7.7 / H8.7（粗黑线）</td></tr>
+      </table>
+      </div>
+      <p class="small muted">注意：左轮 3=B、4=A；右轮 3=A、4=B。<b>不要照左轮的顺序插右轮</b>。</p>
+    </div>
+
+    <div class="card flat">
+      <h3 style="margin-top:0" id="sec8">U8 · 电源 2P</h3>
+      <div class="table-wrap">
+      <table>
+        <tr><th>脚</th><th>信号</th><th>说明</th></tr>
+        <tr><td>1</td><td>+12V</td><td>电池正极（板上经 F3 保险、SW6 总开关）</td></tr>
+        <tr><td>2</td><td>GND</td><td>电池负极</td></tr>
+      </table>
+      </div>
+      <p class="small muted">1、2 脚插反 = 电池反接。插之前先量电池插头的极性，再用万用表确认 U8 上 1 脚是正。</p>
+    </div>
+  </div>
+
+  <h3 id="sec9">3.3 唯一那根飞线：GRAY_OUT 只到 H3.3</h3>
+  <p>载板网表里，灰度模块的 OUT 信号只连到连接器 <b>H3 的第 3 脚</b>，然后就断了 —— 没有连到任何 MCU 引脚。
+    这是画板时漏掉的一根线，不是设计。后果很隐蔽：程序能跑、不报错、<code>Gray_Update()</code> 也会返回 1，
+    但 PA5 是悬空的，ADC 读到的永远是同一个飘忽的值，于是"车永远看不到线"。</p>
+
+  <div class="warn">
+    <b>怎么飞</b>
+    H3 的第 3 脚 → <b>H6 的第 11 脚（PA5）</b>。0.3mm 漆包线或一根杜邦线都行，走线沿板边、绕开电机线和电源线。
+    焊完先断电，用蜂鸣档量"H3.3 ↔ H6.11"通、"这根线 ↔ 旁边任意脚"不通。
+  </div>
+
+  <div class="steps">
+    <li><b>先确认是不是真没接</b><br>断电，蜂鸣档量 H3.3 与 H6.11（PA5）。不通 = 需要飞线。同时量 H3.3 与板上其它脚，确认它没连到别处。</li>
+    <li><b>飞线</b><br>一端焊 H3.3（或从插头背面焊），另一端插/焊 H6.11。长度留一点余量，别绷紧。</li>
+    <li><b>断电量通断</b><br>H3.3 ↔ H6.11 应该响；这根线 ↔ 相邻脚、↔ GND、↔ 5V 都不该响。</li>
+    <li><b>上电量静态电平</b><br>模块上电、探头对着白纸：PA5 对 GND 约 1.0V；黑线上约 0.01V。这一步就能证明整条链路通了。</li>
+    <li><b>发 GRAY 命令看数字</b><br>蓝牙发 <code>GRAY</code>，白纸 raw ≈ 1200 上下，黑线 raw ≈ 10 上下。两值差 1000 以上才算正常。</li>
+  </div>
+
+  <h3 id="sec10">3.4 上电前 5 查 + 安全红线</h3>
+  <div class="grid g2">
+    <div class="card flat">
+      <h3 style="margin-top:0" id="sec11">上电前 5 查</h3>
+      <ol>
+        <li>12V 对 GND 不短路（蜂鸣档不响），F3 保险完好（量通断）。</li>
+        <li>5V / 3V3 实测正常（±5%）：5.0V 左右、3.3V 左右。</li>
+        <li>H3.3 → H6.11（PA5）飞线已接，通断已量。</li>
+        <li>架空发车：两个轮子都<b>向前</b>转。</li>
+        <li>手推车前进：左右编码器计数都<b>为正</b>且变大。</li>
+      </ol>
+    </div>
+    <div class="card flat">
+      <h3 style="margin-top:0" id="sec12">安全红线</h3>
+      <ul>
+        <li>所有 GND 必须共地；12V 与 5V / 3V3 不得混接。</li>
+        <li>编码器供电是 <b>3V3</b>，不是 5V。</li>
+        <li>PA11/PA12 是 USB 烧录口，接线会影响下载。</li>
+        <li>灰度 OUT 若 &gt; 3.3V，必须分压后再接 PA5。</li>
+        <li>电机线远离编码器线 / 灰度线，避免干扰。</li>
+        <li>电池反接会烧板；上电前先量极性。</li>
+      </ul>
+    </div>
+  </div>
+
+  <h2 id="manual">4. 手册 / 资料依据</h2>
+  <p>这一页的每个结论都能在工程里找到出处。写文档和查问题时，按这张表去找，不要凭印象。</p>
+  <div class="table-wrap">
+  <table>
+    <tr><th>想确认什么</th><th>去看哪里</th><th>里面有什么</th></tr>
+    <tr><td>某个脚到底是干什么的</td><td><code>User/Hardware/board.h</code> 顶部注释 + 宏定义</td><td>唯一真相：27 个功能脚 + 4 个不配置脚，逐脚写了网表依据</td></tr>
+    <tr><td>载板上这根线连到哪</td><td><code>接线/Netlist_Schematic1_2026-11-05.tel</code></td><td>网表原始数据；飞线这件事就是从它发现的</td></tr>
+    <tr><td>外部模块怎么插</td><td><code>接线图/接线表.md</code>、<code>接线与烧录说明.md</code></td><td>6 组接线的针脚表、上电 5 查、故障码</td></tr>
+    <tr><td>GPIO 有哪些寄存器、位怎么排</td><td><code>Peripheral/inc/ch32v20x.h</code> 的 <code>GPIO_TypeDef</code></td><td>CFGLR / CFGHR / INDR / OUTDR / BSHR / BCR / LCKR</td></tr>
+    <tr><td>"这个脚能不能当 ADC 用"</td><td><code>ch32v20x_adc.h</code> 的通道定义 + 引脚复用表</td><td>PA5 = <code>ADC_Channel_5</code>，板上就是按这个接的</td></tr>
+    <tr><td>TB6612 真值表</td><td>TB6612FNG 数据手册的功能表</td><td>STBY/IN1/IN2/PWM 四种组合对应正转/反转/短路制动/滑行</td></tr>
+    <tr><td>电源芯片能力</td><td>MP1584、AMS1117 数据手册</td><td>输入范围、输出电流、压差、需要多大散热</td></tr>
+  </table>
+  </div>
+
+  <div class="tip">
+    <b>一个习惯</b>
+    凡是"引脚号"这种会变的东西，只在 <code>board.h</code> 里出现一次。其它文件里如果看到 <code>GPIO_Pin_5</code> 这种裸数字，
+    那就是一个未来的 bug —— 所以本工程连 <code>Imu_Init()</code> 里的 PC13 都在注释里写清了用途。
+  </div>
+
+  <h2 id="calc">5. 关键计算与关键顺序</h2>
+
+  <h3 id="sec13">5.1 如果换的灰度模块 OUT 是 5V 满幅</h3>
+  <p>本工程的模块实测白底约 1.0V、黑线约 0.01V，直连 PA5 就行。但如果换成输出 0～5V 的模块，必须分压，
+    目标是把 5V 压到 <b>3.0V 以内</b>（留 0.3V 余量给 3.3V 轨的波动）。</p>
+  <div class="out" style="margin:12px 0">
+串联分压：Vout = Vin × R2 / (R1 + R2)      R1 = 上臂（OUT → PA5），R2 = 下臂（PA5 → GND）
+
+要求 Vout ≤ 3.0V，Vin = 5V：
+    R2 / (R1 + R2) ≤ 0.6
+    R1 / R2 ≥ 2 / 3
+
+取 R1 = 20kΩ，R2 = 30kΩ：
+    Vout = 5 × 30 / 50 = 3.0V          ✓
+    等效源阻抗 = R1 ∥ R2 = 20k ∥ 30k = 12kΩ
+
+12kΩ 的源阻抗对 ADC 来说偏高，所以 gray.c 里采样时间取最长的 239.5 个 ADC 周期：
+    t = 239.5 / 12MHz ≈ 19.96µs
+</div>
+  <p>这就是为什么 <code>Gray_Init()</code> 里写的是 <code>ADC_SampleTime_239Cycles5</code>，而不是默认的 1.5 周期 ——
+    源码注释里那句"源阻抗高必须拉长"说的就是这件事。</p>
+
+  <h3 id="sec14">5.2 3V3 这一档要扛多少电流</h3>
+  <p>AMS1117 从 5V 降到 3.3V，压差 1.7V，这部分电压全部变成热。粗算一下 3V3 轨上的负载：</p>
+  <div class="table-wrap">
+  <table>
+    <tr><th>负载</th><th>估算电流</th><th>依据</th></tr>
+    <tr><td>OLED SSD1306</td><td>~20mA</td><td>全亮时最大，字符界面平均值更低</td></tr>
+    <tr><td>蓝牙模块</td><td>~20mA</td><td>透传模块常态</td></tr>
+    <tr><td>MPU6050</td><td>~4mA</td><td>数据手册工作电流</td></tr>
+    <tr><td>两个编码器</td><td>~20mA</td><td>霍尔 + 上拉，估算</td></tr>
+    <tr><td>TB6612 逻辑 VCC</td><td>~1mA</td><td>只有内部逻辑</td></tr>
+    <tr><td><b>合计</b></td><td><b>~65mA</b></td><td>功耗 = 1.7V × 0.065A ≈ <b>0.11W</b></td></tr>
+  </table>
+  </div>
+  <p>0.11W 对 SOT-223 封装的 AMS1117 来说完全不用考虑散热。这条计算真正的用途是<b>反证</b>：
+    把编码器改接 5V 只能省掉这 20mA 在 3V3 上的 0.03W，却让四个 GPIO 去承受 5V 电平 —— 收益和风险完全不成比例。</p>
+
+  <h3 id="sec15">5.3 上电顺序：一次只增加一个变量</h3>
+  <p>接线出错最常见的结果是"上电就冒烟"，而冒烟之后你无法判断是哪一步错的。所以上电必须拆成几步，
+    每一步都能单独量、单独判断：</p>
+  <div class="flow">
+    <span class="b">断电量通断</span><i>→</i>
+    <span class="b">只接电池，SW6 断开，量极性</span><i>→</i>
+    <span class="b">合 SW6，量 5V / 3V3</span><i>→</i>
+    <span class="b">断电，插模块</span><i>→</i>
+    <span class="b">上电看 Banner</span><i>→</i>
+    <span class="b">架空发车</span>
+  </div>
+  <p>注意第 3 步和第 4 步之间<b>必须断电</b>。带电插拔排针的瞬间，电源脚和信号脚谁先接触是不确定的 ——
+    这就是"热插拔"能烧 IO 的原因。模块不多、电流不大，但 12V 那一路还在，手一抖就是 12V 蹭到信号脚上。</p>
+
+  <h2 id="code">6. 逐段讲解</h2>
+
+  <h3 id="sec16">6.1 board.h：把"接线"变成宏</h3>
+  <p>先看电机那一组。注意每个信号都是<b>两个宏</b>：一个端口，一个引脚掩码。因为操作 GPIO 时端口和位是分开用的 ——
+    <code>PIN_AIN1_PORT-&gt;BSHR = PIN_AIN1</code> 这种写法在 motor.c 里到处都是。</p>
+  <div class="code" data-src="s-pin-motor" data-title="board.h · TB6612 引脚  第 22–36 行"></div>
+
+  <p>灰度这一组多了一个细节：<code>GRAY_ADC_CH</code> 是 ADC 通道号，不是 GPIO 引脚号。两者必须对应同一个物理脚（PA5 = 通道 5），
+    写错了不会报错，只会读到别的通道。</p>
+  <div class="code" data-src="s-pin-gray" data-title="board.h · 灰度引脚  第 42–49 行"></div>
+
+  <h3 id="sec17">6.2 gray.c：三根 AD 线必须同一拍切换</h3>
+  <p>8 路灰度共用一根模拟输出线，靠 74HC4051 选通道，选通道的地址是 PB3/PB4/PB5 三根线。
+    如果用三次 <code>BSHR</code>/<code>BCR</code> 分别写，中间会出现一个"临时通道"（比如 3 → 4 的中间态是 7 或 0），
+    采样电容就会充上一个错误的电压。所以这里先把三根线要置位和要清零的位分别攒好，<b>一次写进 BSHR</b>。</p>
+  <div class="code" data-src="s-gray-sel" data-title="gray.c · Select()  第 80–88 行"></div>
+  <div class="note">
+    <b>BSHR 的高 16 位是"清零"</b>
+    <code>BSHR = set | (clr &lt;&lt; 16)</code>：低 16 位写 1 = 该脚置高，高 16 位写 1 = 该脚拉低，一次写入同时生效。
+    这是 CH32/STM32 这类 GPIO 最有用的一条特性，下一节 <a href="chip.html">芯片手册导读</a> 会专门算一遍。
+  </div>
+
+  <p>初始化的时候顺序也有讲究：先把三根地址线配成推挽输出并<b>拉低</b>（选中通道 0），再把 PA5 配成模拟输入。</p>
+  <div class="code" data-src="s-gray-init" data-title="gray.c · 灰度 IO 初始化  第 34–42 行"></div>
+
+  <h3 id="sec18">6.3 i2c_soft.c：SDA 为什么必须是开漏</h3>
+  <p>I2C 的 SDA 是<b>双向</b>线：主控要写，也要在读的时候让从机把它拉低（ACK 和读数据）。如果配成推挽，
+    主控输出高电平时会硬顶着一个想拉低的从机 —— 两边对着干，电流全灌进 IO。开漏输出只有"拉低"和"放开"两种状态，
+    高电平由上拉电阻给，谁都不会打架。</p>
+  <div class="code" data-src="s-i2c" data-title="i2c_soft.c · 开漏宏  第 14–18 行"></div>
+  <p>对应的初始化就在下面：SCL 推挽（只由主控驱动，没人跟它抢），SDA 开漏。</p>
+  <div class="code" data-src="s-i2c-init" data-title="i2c_soft.c · SI2C_Init()  第 25–31 行"></div>
+  <p>注意 <code>SDA_H(b)</code> 的注释写的是"开漏: 释放"。同一个宏在读之前也要调用一次 —— 把线放开，让从机有机会拉低。</p>
+
+  <h3 id="sec19">6.4 motor.c：STBY 必须是第一个变低的引脚</h3>
+  <p>这段是全工程最不能改顺序的地方。原因：<code>GPIO_Init()</code> 把引脚从"复位后的浮空输入"变成"推挽输出"的那一瞬间，
+    输出的是<b>输出数据寄存器里当前的值</b>。如果先配成输出、后写 0，中间那几微秒 STBY 可能是高电平，H 桥就使能了。</p>
+  <div class="code" data-src="s-stby" data-title="motor.c · Motor_Init() 前几步  第 41–57 行"></div>
+  <p>所以顺序是：<b>先写 BCR 把锁存器清 0 → 再 GPIO_Init 变成输出</b>。这样引脚"变成输出"的那一刻电平就是低。</p>
+
+  <h3 id="sec20">6.5 encoder.c / led.c：上拉是外部器件决定的</h3>
+  <p>编码器的霍尔是开漏输出，按键的另一端接 GND —— 这两种情况都必须用<b>内部上拉输入</b>，
+    否则没信号的时候引脚是浮空的，读到的值是随机的。</p>
+  <div class="code" data-src="s-enc" data-title="encoder.c · Encoder_Init() 的 IO 部分  第 43–54 行"></div>
+  <p>按键同理，注释里那句"★ 只做输入"是有来历的：旧版把 PA15 当 LED 输出用过，按下 KEY4 等于把输出脚直接短路到 GND。</p>
+  <div class="code" data-src="s-key" data-title="led.c · Key_Init()  第 70–82 行"></div>
+
+  <h3 id="sec21">6.6 蓝牙那两根线为什么一个推挽一个上拉</h3>
+  <p>PA2 是 MCU 的发送脚，永远由 MCU 驱动，所以复用推挽；PA3 是接收脚，由模块驱动，MCU 只读，所以上拉输入 ——
+    模块没插的时候它也不会乱码。</p>
+  <div class="code" data-src="s-bt" data-title="bt.c · BT_Init() 的 IO 部分  第 25–30 行"></div>
+
+  <h2 id="start">7. 你自己怎么上手</h2>
+  <p>拿到一块空板 + 一堆模块，别急着上电。按下面 7 步走，每一步都有一个"能看见/能量到"的结果。</p>
+
+  <div class="steps">
+    <li><b>先只认板子，不接任何模块</b><br>
+      对着 <code>board.h</code> 的注释表，用万用表蜂鸣档把 H3/H1/H2/U1/U2/U8 的每个脚和 MCU 排针一一对出来。
+      对不上的那根，就是飞线或者丝印错误。这一步能查出 90% 的"接好了但不工作"。
+    </li>
+    <li><b>量三档电压</b><br>
+      只接电池、合 SW6，不插模块。量 U8.1 = 12V、5V 排针 = 5.0V、3V3 排针 = 3.3V。三档都对再往下走。
+    </li>
+    <li><b>飞线并验证</b><br>
+      H3.3 → H6.11。断电量通断，上电后探头对白纸量 PA5 对 GND ≈ 1.0V，对黑线 ≈ 0.01V。
+    </li>
+    <li><b>插 OLED，看它亮不亮</b><br>
+      只插 H1。上电应该显示队名和两个轮速。不亮先换 SDA/SCL 试（程序会自动识别），再查 3V3/GND。
+    </li>
+    <li><b>插蓝牙，发一个 <code>?</code></b><br>
+      手机/电脑连上模块，波特率 9600。收到命令列表 = USART2 通了；收到乱码 = 波特率不对。
+    </li>
+    <li><b>架空发车，看方向</b><br>
+      KEY2 发车，倒计时 1 秒后两个轮子都该<b>向前</b>。反了对调该电机的两根线，或者改 <code>motor.c</code> 的 <code>L_FWD_*</code>/<code>R_FWD_*</code>。
+    </li>
+    <li><b>推车看编码器符号</b><br>
+      手往前推，发 <code>ODO</code>，左右计数都该是正数并变大。反了改 <code>board.h</code> 的 <code>ENC_DIR_L/R</code>。
+    </li>
+  </div>
+
+  <h2 id="ex">8. 小练习</h2>
+  <p>下面两题都不许改 .c 文件，只能改 <code>board.h</code>。先自己想，再展开对答案。</p>
+
+  <div class="card flat">
+    <p><b>题 1</b>　假设 MPU6050 不要了，想把灰度的三根地址线从 PB3/PB4/PB5 挪到 PB6/PB7/PB8。要改哪几行？改完能直接用吗？</p>
+    <p><b>题 2</b>　PB10（OLED SDA）配成 <code>GPIO_Mode_Out_OD</code> + <code>GPIO_Speed_50MHz</code>。
+      写出它落在 <code>CFGHR</code> 里的那 4 位，并说明为什么 SCL（PB11）可以配成推挽。</p>
+  </div>
+
+  <details>
+    <summary>展开参考答案</summary>
+    <p><b>题 1</b>　改 <code>board.h</code> 第 82–84 行三个宏（<code>PIN_GRAY_AD0/AD1/AD2</code>）就够了，因为 gray.c 只用宏。
+      但<b>不能直接用</b>：PB6/PB7 是 MPU6050 的软件 I2C（<code>PIN_IMU_SCL/SDA</code>），PB8 是 KEY1 —— 三根线全都撞车。
+      而且灰度地址线是"输出"，I2C 的 SDA 是"开漏双向"，同一个脚两处 <code>GPIO_Init</code> 会互相覆盖，最后谁后初始化听谁的。
+      结论：宏集中只保证"改一处生效"，不保证"改一处安全"，改完必须回来查占用表。</p>
+    <p><b>题 2</b>　<code>GPIO_Mode_Out_OD = 0x14</code>：低 4 位 <code>0x4</code> = CNF 01（开漏）、MODE 00；
+      又因为 <code>0x14 &amp; 0x10</code> 非 0，库函数会把 <code>GPIO_Speed</code> 或进来，<code>GPIO_Speed_50MHz = 3</code>，
+      于是 MODE = 11。合起来 4 位 = <code>CNF(01) &lt;&lt; 2 | MODE(11)</code> = <code>0111</code> = <b>0x7</b>。
+      对照 6.3 节的宏，正是 <code>SDA_L/SDA_H</code> 用的那种"只拉低、放开靠上拉"的写法。
+      SCL 全程只由主控驱动（SSD1306 不做时钟拉伸），没有第二个器件会去拉它，所以推挽没问题 —— 推挽上升沿还更快。</p>
+  </details>
+
+  <h2 id="verify">9. 怎么验证它真的接对了</h2>
+  <p>每一条都写出"应该看到什么"。看不到，就说明这条没过，别跳到下一条。</p>
+  <ul class="checks">
+    <li><input type="checkbox" id="h1"><label for="h1">12V、5V、3V3 三档实测都在 ±5% 以内（量的是排针，不是电池标签）</label></li>
+    <li><input type="checkbox" id="h2"><label for="h2">断电时 H3.3 ↔ H6.11 蜂鸣档响，且与相邻脚不响（飞线接对了）</label></li>
+    <li><input type="checkbox" id="h3"><label for="h3">上电不插模块，OLED 显示"嘻哈队"和左右轮速（说明 3V3 和软件 I2C 都通）</label></li>
+    <li><input type="checkbox" id="h4"><label for="h4">蓝牙发 <code>?</code> 能收到命令列表，波特率 9600 无乱码</label></li>
+    <li><input type="checkbox" id="h5"><label for="h5">白纸上发 <code>GRAY</code>，8 路 raw 都在 1000 以上；压黑线，对应那一路掉到 20 以下</label></li>
+    <li><input type="checkbox" id="h6"><label for="h6">架空发车，两个轮子都向前；用手挡住一个轮子，对应的编码器计数停止增长</label></li>
+    <li><input type="checkbox" id="h7"><label for="h7">手推车前进，<code>ODO</code> 左右计数都为正；倒着推都为负</label></li>
+  </ul>
+
+  <h2 id="pit">10. 踩过的坑</h2>
+  <div class="table-wrap">
+  <table>
+    <tr><th>现象</th><th>原因</th><th>对策</th></tr>
+    <tr><td>程序跑得好好的，灰度永远"全白"</td><td>GRAY_OUT 只到 H3.3，PA5 悬空；程序不报错</td><td>飞线 H3.3 → H6.11，并按 3.3 节五步验一遍</td></tr>
+    <tr><td>OLED 完全不亮，串口却一切正常</td><td>SDA/SCL 插反，或模块 VCC 接错</td><td>程序会自动试互换接法和 0x78/0x7A 两个地址；仍不亮就量 H1.2 是不是 3.3V</td></tr>
+    <tr><td>同一个"3 脚"，左轮是 B、右轮是 A</td><td>两家电机的线序不一样</td><td>照 U1/U2 的针脚表分别插，别照抄另一侧</td></tr>
+    <tr><td>编码器一上电就疯狂计数</td><td>编码器 VCC 接了 5V，或者上拉没开</td><td>VCC 接 3V3；引脚用 <code>GPIO_Mode_IPU</code>；线远离电机线</td></tr>
+    <tr><td>上电瞬间电机"抽"一下</td><td>先 <code>GPIO_Init</code> 成输出、后写 0，中间 STBY 是高</td><td>先 <code>BCR</code> 清锁存器，再 <code>GPIO_Init</code>（6.4 节）</td></tr>
+    <tr><td>蓝牙全是乱码</td><td>模块默认 115200，代码里是 9600</td><td>改 <code>BT_BAUDRATE</code>，或用 AT 命令把模块改到 9600</td></tr>
+    <tr><td>一跑电机就复位 / OLED 花屏</td><td>电机大电流在地线上产生压降，或者电机线贴着信号线</td><td>共地线加粗、电机线远离、电源入口加电容；先架空测试排除机械问题</td></tr>
+    <tr><td>插上蓝牙就下载不了程序</td><td>H2 的 3V3/GND 和 USB1 供电路径打架，或占用了 PA11/PA12</td><td>下载时拔掉 H2；PA11/PA12 永远不配置</td></tr>
+  </table>
+  </div>
+
+  <div class="card flat">
+    <h3 style="margin-top:0" id="sec22">下一步</h3>
+    <p class="small">线接对了，接下来该知道"电和信号是怎么被芯片管起来的"。
+      翻到 <a href="chip.html">芯片手册导读</a>，把 board.h 里的宏和寄存器位对上号；
+      如果想先看程序是怎么跑起来的，回到 <a href="boot.html">上电流程与主循环</a>。</p>
+  </div>
+
+</div>
+</main>
+
+<!-- ==================== 代码源 ==================== -->
+<script type="text/plain" id="s-pin-motor">
+/* --- TB6612 --- */
+#define PIN_PWMA_PORT   GPIOA
+#define PIN_PWMA        GPIO_Pin_8      /* TIM1_CH1 -> 左电机 */
+#define PIN_PWMB_PORT   GPIOA
+#define PIN_PWMB        GPIO_Pin_9      /* TIM1_CH2 -> 右电机 */
+#define PIN_AIN1_PORT   GPIOB
+#define PIN_AIN1        GPIO_Pin_13
+#define PIN_AIN2_PORT   GPIOB
+#define PIN_AIN2        GPIO_Pin_14
+#define PIN_BIN1_PORT   GPIOA
+#define PIN_BIN1        GPIO_Pin_4
+#define PIN_BIN2_PORT   GPIOA
+#define PIN_BIN2        GPIO_Pin_10
+#define PIN_STBY_PORT   GPIOB
+#define PIN_STBY        GPIO_Pin_15
+</script>
+
+<script type="text/plain" id="s-pin-gray">
+/* --- 灰度 (感为 8 路, 74HC4051 纯模拟版) --- */
+#define PIN_GRAY_OUT_PORT  GPIOA
+#define PIN_GRAY_OUT       GPIO_Pin_5   /* ★ 飞线: H3.3(OUT) -> PA5 ★ */
+#define GRAY_ADC_CH        ADC_Channel_5
+#define PIN_GRAY_AD_PORT   GPIOB
+#define PIN_GRAY_AD0       GPIO_Pin_3
+#define PIN_GRAY_AD1       GPIO_Pin_4
+#define PIN_GRAY_AD2       GPIO_Pin_5
+</script>
+
+<script type="text/plain" id="s-gray-sel">
+static void Select(uint8_t ch)
+{
+    uint32_t set = 0, clr = 0;
+    if (ch & 1) set |= PIN_GRAY_AD0; else clr |= PIN_GRAY_AD0;
+    if (ch & 2) set |= PIN_GRAY_AD1; else clr |= PIN_GRAY_AD1;
+    if (ch & 4) set |= PIN_GRAY_AD2; else clr |= PIN_GRAY_AD2;
+    /* BSHR 高 16 位清零, 低 16 位置位: 三根线同一拍切换, 不出现中间通道 */
+    PIN_GRAY_AD_PORT->BSHR = set | (clr << 16);
+}
+</script>
+
+<script type="text/plain" id="s-gray-init">
+    g.GPIO_Speed = GPIO_Speed_10MHz;
+    g.GPIO_Mode  = GPIO_Mode_Out_PP;
+    g.GPIO_Pin   = PIN_GRAY_AD0 | PIN_GRAY_AD1 | PIN_GRAY_AD2;
+    GPIO_Init(PIN_GRAY_AD_PORT, &g);
+    PIN_GRAY_AD_PORT->BCR = PIN_GRAY_AD0 | PIN_GRAY_AD1 | PIN_GRAY_AD2;
+
+    g.GPIO_Mode = GPIO_Mode_AIN;
+    g.GPIO_Pin  = PIN_GRAY_OUT;
+    GPIO_Init(PIN_GRAY_OUT_PORT, &g);
+</script>
+
+<script type="text/plain" id="s-i2c">
+#define SCL_H(b)   ((b)->port->BSHR = (b)->scl)
+#define SCL_L(b)   ((b)->port->BCR  = (b)->scl)
+#define SDA_H(b)   ((b)->port->BSHR = (b)->sda)     /* 开漏: 释放 */
+#define SDA_L(b)   ((b)->port->BCR  = (b)->sda)
+#define SDA_IN(b)  (((b)->port->INDR & (b)->sda) != 0)
+</script>
+
+<script type="text/plain" id="s-i2c-init">
+    g.GPIO_Speed = GPIO_Speed_50MHz;
+    g.GPIO_Mode  = GPIO_Mode_Out_PP;
+    g.GPIO_Pin   = b->scl;
+    GPIO_Init(b->port, &g);
+    g.GPIO_Mode  = GPIO_Mode_Out_OD;
+    g.GPIO_Pin   = b->sda;
+    GPIO_Init(b->port, &g);
+</script>
+
+<script type="text/plain" id="s-stby">
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA | RCC_APB2Periph_GPIOB |
+                           RCC_APB2Periph_TIM1, ENABLE);
+
+    /* ★ 第一步: STBY 先输出低, 再配其它脚 -> 上电过程中电机绝不会动 */
+    PIN_STBY_PORT->BCR = PIN_STBY;
+    g.GPIO_Speed = GPIO_Speed_10MHz;
+    g.GPIO_Mode  = GPIO_Mode_Out_PP;
+    g.GPIO_Pin   = PIN_STBY;  GPIO_Init(PIN_STBY_PORT, &g);
+    s_enabled = 0;
+
+    /* 方向脚全部拉低 (= 停止) */
+    PIN_AIN1_PORT->BCR = PIN_AIN1; PIN_AIN2_PORT->BCR = PIN_AIN2;
+    PIN_BIN1_PORT->BCR = PIN_BIN1; PIN_BIN2_PORT->BCR = PIN_BIN2;
+    g.GPIO_Pin = PIN_AIN1; GPIO_Init(PIN_AIN1_PORT, &g);
+    g.GPIO_Pin = PIN_AIN2; GPIO_Init(PIN_AIN2_PORT, &g);
+    g.GPIO_Pin = PIN_BIN1; GPIO_Init(PIN_BIN1_PORT, &g);
+    g.GPIO_Pin = PIN_BIN2; GPIO_Init(PIN_BIN2_PORT, &g);
+</script>
+
+<script type="text/plain" id="s-enc">
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA, ENABLE);
+    RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM2 | RCC_APB1Periph_TIM3, ENABLE);
+
+    g.GPIO_Speed = GPIO_Speed_10MHz;
+    g.GPIO_Mode  = GPIO_Mode_IPU;                       /* 霍尔开漏输出, 开内部上拉 */
+    g.GPIO_Pin   = GPIO_Pin_0 | GPIO_Pin_1;             /* 右: TIM2 CH1/CH2 */
+    GPIO_Init(GPIOA, &g);
+    g.GPIO_Pin   = GPIO_Pin_6 | GPIO_Pin_7;             /* 左: TIM3 CH1/CH2 */
+    GPIO_Init(GPIOA, &g);
+
+    InitOne(ENC_L_TIM);
+    InitOne(ENC_R_TIM);
+</script>
+
+<script type="text/plain" id="s-key">
+void Key_Init(void)
+{
+    GPIO_InitTypeDef g = {0};
+    uint8_t i;
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA | RCC_APB2Periph_GPIOB, ENABLE);
+    g.GPIO_Mode = GPIO_Mode_IPU;            /* ★ 只做输入: 按键另一端是 GND */
+    g.GPIO_Speed = GPIO_Speed_2MHz;
+    for (i = 0; i < 4; i++)
+    {
+        g.GPIO_Pin = s_kp[i].pin;
+        GPIO_Init(s_kp[i].port, &g);
+    }
+}
+</script>
+
+<script type="text/plain" id="s-bt">
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA, ENABLE);
+    RCC_APB1PeriphClockCmd(RCC_APB1Periph_USART2, ENABLE);
+
+    g.GPIO_Speed = GPIO_Speed_10MHz;
+    g.GPIO_Pin   = GPIO_Pin_2;  g.GPIO_Mode = GPIO_Mode_AF_PP;  GPIO_Init(GPIOA, &g);
+    g.GPIO_Pin   = GPIO_Pin_3;  g.GPIO_Mode = GPIO_Mode_IPU;    GPIO_Init(GPIOA, &g);
+</script>
+
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  var $=Site.$, $$=Site.$$;
+
+  /* ============ 引脚明细数据 ============ */
+  var D = {
+    PA0:{m:'ENC_R_TIM = TIM2（右编码器用 TIM2，没有单脚宏）', w:'encoder.c · Encoder_Init() 第 46–49 行', mo:'GPIO_Mode_IPU 上拉输入', nib:'1000', n:'霍尔开漏，靠上拉拉高。TIM2 被 TIM_EncoderInterfaceConfig() 配成编码器模式，CH1 内部接到 TI1。'},
+    PA1:{m:'ENC_R_TIM = TIM2', w:'encoder.c · Encoder_Init() 第 46–49 行', mo:'GPIO_Mode_IPU 上拉输入', nib:'1000', n:'和 PA0 一起构成右轮的 A/B 两相，4 倍频计数。'},
+    PA2:{m:'（无引脚宏）BT_BAUDRATE = 9600', w:'bt.c · BT_Init() 第 29 行', mo:'GPIO_Mode_AF_PP 复用推挽', nib:'1001', n:'名字叫"蓝牙 RXD"，方向是 MCU 的 TX —— 接模块的 RXD，交叉。USART2 挂在 APB1（48MHz）。'},
+    PA3:{m:'（无引脚宏）', w:'bt.c · BT_Init() 第 30 行', mo:'GPIO_Mode_IPU 上拉输入', nib:'1000', n:'MCU 的 RX。上拉输入保证模块没插时不会悬空收到乱码。'},
+    PA4:{m:'PIN_BIN1_PORT = GPIOA / PIN_BIN1 = GPIO_Pin_4', w:'motor.c · Motor_Init() 第 57 行', mo:'GPIO_Mode_Out_PP 10MHz', nib:'0001', n:'右轮方向脚之一。参考平衡车的代码用 PA11，那是 USB 口，载板已经改到 PA4。'},
+    PA5:{m:'PIN_GRAY_OUT_PORT = GPIOA / PIN_GRAY_OUT = GPIO_Pin_5', w:'gray.c · Gray_Init() 第 40–42 行', mo:'GPIO_Mode_AIN 模拟输入', nib:'0000', n:'★ 必须飞线 H3.3 → H6.11。AIN 模式会断开数字输入缓冲，读 INDR 永远是 0，只能走 ADC。'},
+    PA6:{m:'ENC_L_TIM = TIM3', w:'encoder.c · Encoder_Init() 第 50–51 行', mo:'GPIO_Mode_IPU 上拉输入', nib:'1000', n:'左轮 A 相，TIM3_CH1。'},
+    PA7:{m:'ENC_L_TIM = TIM3', w:'encoder.c · Encoder_Init() 第 50–51 行', mo:'GPIO_Mode_IPU 上拉输入', nib:'1000', n:'左轮 B 相，TIM3_CH2。'},
+    PA8:{m:'PIN_PWMA_PORT = GPIOA / PIN_PWMA = GPIO_Pin_8', w:'motor.c · Motor_Init() 第 83 行', mo:'GPIO_Mode_AF_PP 10MHz', nib:'1001', n:'TIM1_CH1，左电机 PWM。注意：<b>先</b>把 CCR 清 0，<b>最后</b>才切复用 —— 反了上电瞬间可能是高电平。'},
+    PA9:{m:'PIN_PWMB_PORT = GPIOA / PIN_PWMB = GPIO_Pin_9', w:'motor.c · Motor_Init() 第 84 行', mo:'GPIO_Mode_AF_PP 10MHz', nib:'1001', n:'TIM1_CH2，右电机 PWM。'},
+    PA10:{m:'PIN_BIN2_PORT = GPIOA / PIN_BIN2 = GPIO_Pin_10', w:'motor.c · Motor_Init() 第 58 行', mo:'GPIO_Mode_Out_PP 10MHz', nib:'0001', n:'右轮方向脚之二。BIN1/BIN2 同时为高 = 短路制动。'},
+    PA11:{m:'（无宏，只在 board.h 注释里标了"不配置"）', w:'没有任何 .c 配置它', mo:'保持复位默认（浮空输入）', nib:'—', n:'USB1 D−，烧录口。一旦配成别的模式，WCHISPTool 就下不进程序。'},
+    PA12:{m:'（无宏）', w:'没有任何 .c 配置它', mo:'保持复位默认', nib:'—', n:'USB1 D+，同上。'},
+    PA13:{m:'（无宏）', w:'没有任何 .c 配置它', mo:'保持复位默认（SWDIO）', nib:'—', n:'调试口。配置它会掉 SWD 连接，只能靠 USB 重新下载。'},
+    PA14:{m:'（无宏）', w:'没有任何 .c 配置它', mo:'保持复位默认（SWCLK）', nib:'—', n:'调试口。'},
+    PA15:{m:'PIN_KEY4_PORT = GPIOA / PIN_KEY4 = GPIO_Pin_15', w:'led.c · Key_Init() 第 70–82 行', mo:'GPIO_Mode_IPU 上拉输入', nib:'1000', n:'按键另一端接 GND，<b>只能做输入</b>。旧版当 LED 输出用，按下 = 输出脚短路到地。'},
+    PB0:{m:'PIN_LED_PORT = GPIOB / PIN_LED = GPIO_Pin_0', w:'led.c · Led_Init() 第 19–26 行', mo:'GPIO_Mode_Out_PP 2MHz', nib:'0010', n:'高电平亮（LED_ON_LEVEL = 1），R1 1kΩ 限流。2MHz 足够，灯效最快也就 50Hz 闪。'},
+    PB3:{m:'PIN_GRAY_AD0（PIN_GRAY_AD_PORT = GPIOB）', w:'gray.c · Gray_Init() 第 34–38 行', mo:'GPIO_Mode_Out_PP 10MHz', nib:'0001', n:'74HC4051 的地址位 A0。初始化后立刻 BCR 拉低，选中通道 0。'},
+    PB4:{m:'PIN_GRAY_AD1', w:'gray.c · Gray_Init() 第 34–38 行', mo:'GPIO_Mode_Out_PP 10MHz', nib:'0001', n:'地址位 A1。'},
+    PB5:{m:'PIN_GRAY_AD2', w:'gray.c · Gray_Init() 第 34–38 行', mo:'GPIO_Mode_Out_PP 10MHz', nib:'0001', n:'地址位 A2。H3.4 = EN 已经接 GND，4051 常使能，不用软件控制。'},
+    PB6:{m:'PIN_IMU_PORT = GPIOB / PIN_IMU_SCL = GPIO_Pin_6', w:'i2c_soft.c · SI2C_Init() 第 25–28 行（由 imu.c Imu_Init 调用）', mo:'GPIO_Mode_Out_PP 50MHz', nib:'0011', n:'软件 I2C 的 SCL，只由主控驱动，所以推挽。50MHz 是为了让翻转沿尽量快。'},
+    PB7:{m:'PIN_IMU_PORT = GPIOB / PIN_IMU_SDA = GPIO_Pin_7', w:'i2c_soft.c · SI2C_Init() 第 29–31 行', mo:'GPIO_Mode_Out_OD 50MHz', nib:'0111', n:'SDA 双向，必须开漏：读之前先写 1"释放"总线，让从机有机会拉低应答。'},
+    PB8:{m:'PIN_KEY1_PORT = GPIOB / PIN_KEY1 = GPIO_Pin_8', w:'led.c · Key_Init() 第 70–82 行', mo:'GPIO_Mode_IPU 上拉输入', nib:'1000', n:'模式键，短按 1→2→3→4。'},
+    PB9:{m:'PIN_KEY2_PORT = GPIOB / PIN_KEY2 = GPIO_Pin_9', w:'led.c · Key_Init() 第 70–82 行', mo:'GPIO_Mode_IPU 上拉输入', nib:'1000', n:'发车/停车。运行中任何时候按都先停车，优先级最高。'},
+    PB10:{m:'PIN_OLED_PORT = GPIOB / PIN_OLED_B = GPIO_Pin_10（默认 SDA）', w:'oled.c · OLED_Init() → Detect() → SI2C_Init()', mo:'GPIO_Mode_Out_OD 50MHz', nib:'0111', n:'上电会自动试"SDA/SCL 互换"，所以插反了也能亮 —— 但板子上仍标了默认方向。'},
+    PB11:{m:'PIN_OLED_PORT = GPIOB / PIN_OLED_A = GPIO_Pin_11（默认 SCL）', w:'oled.c · OLED_Init() → Detect() → SI2C_Init()', mo:'GPIO_Mode_Out_PP 50MHz', nib:'0011', n:'SSD1306 不做时钟拉伸，SCL 只有主控驱动，推挽即可。'},
+    PB12:{m:'PIN_KEY3_PORT = GPIOB / PIN_KEY3 = GPIO_Pin_12', w:'led.c · Key_Init() 第 70–82 行', mo:'GPIO_Mode_IPU 上拉输入', nib:'1000', n:'速度档 60/80/100/120/140%。'},
+    PB13:{m:'PIN_AIN1_PORT = GPIOB / PIN_AIN1 = GPIO_Pin_13', w:'motor.c · Motor_Init() 第 55 行', mo:'GPIO_Mode_Out_PP 10MHz', nib:'0001', n:'左轮方向脚之一。和 PB14 配合：13=1/14=0 正转，13=0/14=1 反转，两个都为高 = 短路制动（刹车），都为低 = 滑行。'},
+    PB14:{m:'PIN_AIN2_PORT = GPIOB / PIN_AIN2 = GPIO_Pin_14', w:'motor.c · Motor_Init() 第 56 行', mo:'GPIO_Mode_Out_PP 10MHz', nib:'0001', n:'左轮方向。'},
+    PB15:{m:'PIN_STBY_PORT = GPIOB / PIN_STBY = GPIO_Pin_15', w:'motor.c · Motor_Init() 第 46–49 行', mo:'GPIO_Mode_Out_PP 10MHz', nib:'0001', n:'TB6612 整片使能，高有效。<b>全工程第一个变低的引脚</b>，先写 BCR 再 GPIO_Init。'},
+    PC13:{m:'（无宏）直接用 GPIO_Pin_13', w:'imu.c · Imu_Init() 第 61–66 行', mo:'GPIO_Mode_IPU 2MHz', nib:'1000', n:'模块的 INT 脚，本程序纯轮询，不用中断；配成上拉只是防止悬空输入乱跳。'}
+  };
+
+  /* 过滤 + 点击 */
+  var rows = $$('#pinTable tbody tr');
+  function filter(g){
+    rows.forEach(function(tr){
+      var hit = (g==='all') || (tr.getAttribute('data-g')===g);
+      tr.style.opacity = hit ? '' : '0.28';
+      tr.style.background = (hit && g!=='all') ? 'rgba(56,189,248,.12)' : '';
+      tr.style.cursor = 'pointer';
+    });
+    $$('#pinFilter button').forEach(function(b){
+      b.className = 'btn' + (b.getAttribute('data-g')===g ? ' primary' : '');
+    });
+  }
+  $$('#pinFilter button').forEach(function(b){
+    b.onclick = function(){ filter(b.getAttribute('data-g')); };
+  });
+  filter('all');
+
+  rows.forEach(function(tr){
+    tr.onclick = function(){
+      var p = tr.getAttribute('data-pin'), d = D[p];
+      rows.forEach(function(r){ r.style.borderLeft=''; });
+      tr.style.borderLeft = '3px solid var(--acc)';
+      if(!d) return;
+      $('#pinDetail').innerHTML =
+        '<h3 style="margin-top:0"><code>'+p+'</code> · '+tr.children[1].textContent+'</h3>'+
+        '<div class="kv">'+
+          '<dt>board.h 宏</dt><dd><code>'+d.m+'</code></dd>'+
+          '<dt>在哪初始化</dt><dd>'+d.w+'</dd>'+
+          '<dt>配成什么</dt><dd><code>'+d.mo+'</code></dd>'+
+          '<dt>4 位寄存器值</dt><dd><code>'+d.nib+'</code>（CFGLR 管引脚 0–7，CFGHR 管 8–15）</dd>'+
+        '</div>'+
+        '<p class="small" style="margin:8px 0 0">'+d.n+'</p>';
+    };
+  });
+
+  /* ============ 电源树画布 ============ */
+  var RAIL = {
+    all:'绿色之外全部高亮。整棵树只有一个 12V 源头，5V 和 3V3 都是它分出来的。',
+    '12':'12V 只去一个地方：<b>TB6612 的 VM</b>。它不进 MCU，也不进任何逻辑电路 —— 这也是为什么 VM 和 VCC 绝不能插反。',
+    '5':'5V 有三个去处：灰度模块（8 个 LED 要电流）、nano 板的 5V 输入、以及 AMS1117 的输入。',
+    '3':'3V3 是"逻辑电"：OLED、蓝牙、MPU6050、两个编码器、TB6612 的逻辑 VCC 全在这里。所以这一档最怕被 5V 顶。'
+  };
+
+  var NODES = [
+    {x:20,  y:24, w:92,  h:34, t:'电池 12V', s:'U8.1',      r:'12'},
+    {x:132, y:24, w:72,  h:34, t:'F3 保险',  s:'',          r:'12'},
+    {x:224, y:24, w:70,  h:34, t:'SW6',      s:'总开关',    r:'12'},
+    {x:430, y:24, w:154, h:34, t:'TB6612 VM',s:'U7.1  电机功率', r:'12'},
+    {x:224, y:96, w:180, h:36, t:'MP1584 → 5V', s:'U5  降压', r:'5'},
+    {x:316, y:176,w:110, h:34, t:'灰度 H3.2', s:'+5V',      r:'5'},
+    {x:446, y:176,w:110, h:34, t:'nano 5V',  s:'H4.2/H6.19',r:'5'},
+    {x:576, y:176,w:120, h:34, t:'AMS1117 → 3V3', s:'U6', r:'3'},
+    {x:96,  y:268,w:106, h:34, t:'OLED H1.2',s:'3V3',       r:'3'},
+    {x:214, y:268,w:106, h:34, t:'蓝牙 H2.1',s:'3V3',       r:'3'},
+    {x:332, y:268,w:106, h:34, t:'MPU 1.1',  s:'3V3',       r:'3'},
+    {x:450, y:268,w:118, h:34, t:'编码器',   s:'U1.5 / U2.5', r:'3'},
+    {x:580, y:268,w:130, h:34, t:'TB6612 VCC', s:'U7.2 逻辑', r:'3'}
+  ];
+
+  function rr(ctx,x,y,w,h,r){
+    ctx.beginPath();
+    ctx.moveTo(x+r,y);
+    ctx.arcTo(x+w,y,x+w,y+h,r);
+    ctx.arcTo(x+w,y+h,x,y+h,r);
+    ctx.arcTo(x,y+h,x,y,r);
+    ctx.arcTo(x,y,x+w,y,r);
+    ctx.closePath();
+  }
+
+  function drawTree(hi){
+    var cv = $('#pwrCv');
+    if(!cv) return;
+    var dpr = window.devicePixelRatio || 1;
+    var W = cv.clientWidth || 760;
+    var s = W / 760;
+    var H = Math.round(330 * s);
+    cv.width = W * dpr; cv.height = H * dpr; cv.style.height = H + 'px';
+    var ctx = cv.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    ctx.scale(s, s);
+
+    var C = {'12':'#fbbf24', '5':'#38bdf8', '3':'#34d399'};
+
+    /* 连线 */
+    ctx.lineWidth = 1.6;
+    function line(x1,y1,x2,y2,rail){
+      var on = (hi==='all' || hi===rail);
+      ctx.strokeStyle = on ? (C[rail]||'#64748b') : '#1f2b3d';
+      ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
+    }
+    line(112,41,132,41,'12');
+    line(204,41,224,41,'12');
+    line(294,41,340,41,'12');
+    line(340,41,430,41,'12');      /* 去 VM */
+    line(340,41,340,114,'12');     /* 向下到 MP1584 */
+    line(340,114,404,114,'12');
+    line(404,114,404,132,'12');    /* MP1584 输出向下 */
+    line(314,132,404,132,'5');
+    line(314,132,314,155,'5');     /* 5V 母线 */
+    line(314,155,636,155,'5');
+    line(371,155,371,176,'5');
+    line(501,155,501,176,'5');
+    line(636,155,636,176,'3');
+    line(636,210,636,238,'3');     /* 3V3 母线 */
+    line(149,238,645,238,'3');
+    line(149,238,149,268,'3');
+    line(267,238,267,268,'3');
+    line(385,238,385,268,'3');
+    line(509,238,509,268,'3');
+    line(645,238,645,268,'3');
+
+    /* 节点 */
+    NODES.forEach(function(n){
+      var on = (hi==='all' || hi===n.r);
+      var col = C[n.r] || '#94a3b8';
+      rr(ctx, n.x, n.y, n.w, n.h, 8);
+      ctx.fillStyle = on ? 'rgba(20,28,40,.95)' : 'rgba(16,22,32,.55)';
+      ctx.fill();
+      ctx.lineWidth = on ? 1.8 : 1;
+      ctx.strokeStyle = on ? col : '#243044';
+      ctx.stroke();
+      ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+      ctx.font = 'bold 12px Consolas,monospace';
+      ctx.fillStyle = on ? '#e6edf7' : '#3f4d63';
+      ctx.fillText(n.t, n.x + 9, n.y + n.h/2 - (n.s ? 6 : 0));
+      if(n.s){
+        ctx.font = '9.5px Consolas,monospace';
+        ctx.fillStyle = on ? '#7d90a8' : '#33415a';
+        ctx.fillText(n.s, n.x + 9, n.y + n.h/2 + 8);
+      }
+    });
+
+    /* 电源轨标签 */
+    ctx.font = 'bold 11px Consolas,monospace';
+    ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = (hi==='all'||hi==='5') ? C['5'] : '#3f4d63';
+    ctx.fillText('5V 母线', 320, 172);
+    ctx.fillStyle = (hi==='all'||hi==='3') ? C['3'] : '#3f4d63';
+    ctx.fillText('3V3 母线', 558, 262);
+
+    ctx.fillStyle = '#4a5a73';
+    ctx.font = '10.5px Consolas,monospace';
+    ctx.textAlign = 'right';
+    ctx.fillText('所有 GND 共地 →', 744, 322);
+  }
+
+  $$('#railBtns button').forEach(function(b){
+    b.onclick = function(){
+      var r = b.getAttribute('data-r');
+      $$('#railBtns button').forEach(function(x){ x.className = 'btn' + (x===b?' primary':''); });
+      drawTree(r);
+      $('#railOut').innerHTML = RAIL[r];
+    };
+  });
+  var lastW = 0;
+  window.addEventListener('resize', function(){
+    var w = $('#pwrCv').clientWidth;
+    if(w !== lastW){ lastW = w; drawTree('all'); }
+  });
+  lastW = $('#pwrCv').clientWidth;
+  drawTree('all');
+  $('#railOut').innerHTML = RAIL.all;
+})();
+</script>
+</body>
+</html>

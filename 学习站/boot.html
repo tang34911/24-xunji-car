@@ -1,0 +1,926 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>上电流程与主循环 · 循迹小车拆解</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="boot">
+<div id="sidebar"></div>
+<button id="mobileBtn">☰</button>
+<div id="toc"></div>
+
+<main id="main">
+<div class="wrap">
+
+  <div class="topbar">
+    <div class="crumb">第一步 / 02 · <b>全局</b></div>
+    <div class="spacer"></div>
+    <span class="pill">startup .S</span><span class="pill gray">system_ch32v20x.c</span><span class="pill gray">timer.c</span>
+  </div>
+
+  <h1>上电流程与主循环</h1>
+  <p class="muted">从合上开关到车能跑，芯片只做了几十件事。这一页把它们按<b>真实顺序</b>摆开，并且说清每一步挪动之后会出什么事。</p>
+
+  <div class="card">
+    <h2 id="need" style="margin-top:0">1. 它到底要解决什么</h2>
+    <p>裸机程序没有操作系统帮忙。<b>栈在哪、全局变量初值谁拷、时钟谁开、内存谁清</b>，全都要自己干。
+      这一层的目标是：上电后几十毫秒内进入一个<b>时间可预测、不会失控</b>的循环，并且任何一环出问题都能把电机断掉。</p>
+
+    <div class="table-wrap">
+    <table>
+      <tr><th>约束</th><th>为什么</th><th>代码里的对策</th></tr>
+      <tr><td>复位后 RAM 里是随机值</td><td>C 语言要求"已初始化的全局变量"上电就有初值</td><td>Flash 里存一份初值，启动时拷到 RAM（.data 段）</td></tr>
+      <tr><td>未初始化的全局变量必须是 0</td><td>这是 C 标准，不是可选项</td><td>启动时把 .bss 段整段写 0</td></tr>
+      <tr><td>复位后默认跑 HSI 8MHz</td><td>8MHz 跑不动浮点 PID 和 20kHz PWM 的计算</td><td><code>SystemInit()</code> 把 HSE 8MHz 经过 PLL ×12 变成 96MHz</td></tr>
+      <tr><td>上电到 main 之间不能有电机动作</td><td>那段时间 IO 是浮空的，TB6612 的 STBY 可能被拉高</td><td><code>main()</code> 里第一个外设初始化就是 <code>Motor_Init()</code></td></tr>
+      <tr><td>控制必须在固定节拍上</td><td>用 <code>delay()</code> 定周期，一改代码周期就变</td><td>TIM4 每 1ms 中断，每 10 次置一个标志，主循环取走</td></tr>
+      <tr><td>主循环任何一处卡住都不能带着 PWM 冲出去</td><td>软件 I2C 死等、Flash 写超时都可能卡住</td><td>心跳保护（60ms）+ 独立看门狗（1s）+ HardFault 先断电</td></tr>
+    </table>
+    </div>
+  </div>
+
+  <h2 id="chain">2. 原理：复位向量到 main 的完整链条</h2>
+  <p>复位的一瞬间，CPU 的 PC 被硬件设成一个固定值（CH32V203 是 <code>0x00000000</code>，映射到 Flash 起始）。
+      那里放的<b>不是 main</b>，而是一条跳转指令。整条链条是这样的：</p>
+
+  <div class="flow">
+    <span class="b">复位</span><i>→</i>
+    <span class="b">0x0: j handle_reset</span><i>→</i>
+    <span class="b">设 gp（全局指针）</span><i>→</i>
+    <span class="b">设 sp（栈顶）</span><i>→</i>
+    <span class="b">.data 从 Flash 拷到 RAM</span><i>→</i>
+    <span class="b">.bss 清零</span><i>→</i>
+    <span class="b">配 CSR（流水线 / 嵌套 / 向量表）</span><i>→</i>
+    <span class="b">SystemInit（时钟）</span><i>→</i>
+    <span class="b">mret 到 main</span>
+  </div>
+
+  <div class="table-wrap">
+  <table>
+    <tr><th>阶段</th><th>做什么</th><th>为什么裸机必须自己做</th><th>在哪一行</th></tr>
+    <tr><td>_start</td><td>一条 <code>j handle_reset</code></td><td>复位向量只有 4 字节，放不下初始化代码</td><td>startup 第 17–18 行</td></tr>
+    <tr><td>gp</td><td><code>la gp, __global_pointer$</code></td><td>RISC-V 的"小数据区"寻址靠 gp 做基址，编译器生成的取变量指令默认用它</td><td>startup 第 209 行</td></tr>
+    <tr><td>sp</td><td><code>la sp, _eusrstack</code></td><td>复位后 sp 是随机值，第一次函数调用压栈就会写飞</td><td>startup 第 212 行</td></tr>
+    <tr><td>.data</td><td>从 <code>_data_lma</code> 拷到 <code>_data_vma</code></td><td>有初值的全局变量，初值存在 Flash，运行要用 RAM 里的副本</td><td>startup 第 214–225 行</td></tr>
+    <tr><td>.bss</td><td><code>_sbss</code> 到 <code>_ebss</code> 写 0</td><td>未初始化全局变量按标准必须是 0</td><td>startup 第 226–234 行</td></tr>
+    <tr><td>CSR</td><td>流水线、嵌套、mstatus、mtvec</td><td>决定中断能不能嵌套、进中断时现场怎么保存</td><td>startup 第 235–247 行</td></tr>
+    <tr><td>SystemInit</td><td>开 HSE、配 PLL、切时钟源</td><td>时钟不配，后面所有定时器/串口的分频全错</td><td>startup 第 249 行</td></tr>
+    <tr><td>进 main</td><td><code>mepc = main; mret</code></td><td>用"从中断返回"的方式跳过去，顺便把机器模式的状态摆正</td><td>startup 第 250–252 行</td></tr>
+  </table>
+  </div>
+
+  <div class="warn">
+    <b>这份启动文件里没有 <code>__libc_init_array</code></b>
+    标准 RISC-V 的 crt0 在 <code>SystemInit</code> 之后还会调一次 <code>__libc_init_array</code>，用来跑 <code>.init_array</code> 里的函数
+    （C++ 全局构造函数、<code>__attribute__((constructor))</code>）。这份 D6 的启动文件我逐行看过 254 行，<b>直接就从 SystemInit 跳到了 main</b>，
+    链接脚本里 <code>__init_array_start/end</code> 也只是 <code>PROVIDE</code> 出来、没有任何人引用。
+    本工程是纯 C，没有依赖它；但如果哪天你加了一个 C++ 文件或者 constructor，它<b>不会执行</b>，而且不会报错。
+  </div>
+
+  <h3 id="sec1">2.1 那 4 个字节：_start 只做一件事</h3>
+  <p>复位向量位置上放的是 <code>_start</code>，而它整段只有一个跳转。为什么不直接在这里初始化？
+    因为 <code>_start</code> 必须占最少的空间、排在最前面 —— 后面紧接着就是中断向量表，它必须落在固定的偏移上。</p>
+  <div class="code" data-src="s-start" data-title="startup_ch32v20x_D6.S · _start  第 14–18 行"></div>
+
+  <h3 id="sec2">2.2 向量表：第 2、3 项才是本工程的</h3>
+  <p>向量表的前 16 项是内核异常（复位、NMI、HardFault、ecall、断点、SysTick……），之后才是外设中断。
+    本工程只覆盖了其中两个（NMI 和 HardFault），其余都是启动文件里的 <code>.weak</code> 空实现 —— 一个死循环。</p>
+  <div class="code" data-src="s-vector" data-title="startup_ch32v20x_D6.S · 向量表  第 20–39 行"></div>
+  <p class="small muted"><code>.weak</code> 的意思是"弱符号"：C 文件里定义了同名函数（比如 <code>ch32v20x_it.c</code> 里的
+    <code>HardFault_Handler</code>），链接器就用 C 的那个；没定义才用这里的空壳。所以加中断处理函数只需要在 .c 里写同名函数，<b>不用改启动文件</b>。</p>
+
+  <h3 id="sec3">2.3 handle_reset：47 条指令做完四件事</h3>
+  <div class="code" data-src="s-reset" data-title="startup_ch32v20x_D6.S · handle_reset  第 206–252 行"></div>
+  <div class="table-wrap">
+  <table>
+    <tr><th>段落</th><th>指令</th><th>在做什么</th><th>不做会怎样</th></tr>
+    <tr><td>gp</td><td><code>la gp, __global_pointer$</code></td><td>把"小数据区"的基址装进 gp</td><td>编译器用 gp 相对寻址访问全局变量，gp 是随机值 → 读写全飞到别的地址</td></tr>
+    <tr><td>sp</td><td><code>la sp, _eusrstack</code></td><td>栈顶 = RAM 最后一个字节（0x20005000）</td><td>第一次函数调用压栈就写到随机地址，可能直接改写外设寄存器</td></tr>
+    <tr><td>.data</td><td><code>lw t0,(a0) / sw t0,(a1)</code> 循环</td><td>把 Flash 里的初值拷到 RAM</td><td>所有"有初值的全局变量"上电都是随机值。本工程 .data 只有 96 字节，但这个循环不能省</td></tr>
+    <tr><td>.bss</td><td><code>sw zero,(a0)</code> 循环</td><td>把未初始化段清 0</td><td>g_par 之类的结构体全是随机值，参数校验会挂</td></tr>
+    <tr><td>CSR</td><td><code>csrw 0xbc0 / 0x804 / mstatus / mtvec</code></td><td>开流水线预测、开中断嵌套和硬件压栈、配向量表</td><td>中断不会嵌套（串口会把节拍推后），或者进中断时现场保存方式不对</td></tr>
+    <tr><td>跳转</td><td><code>jal SystemInit</code> / <code>mret</code></td><td>先配时钟，再用"中断返回"的方式进 main</td><td>main 里所有定时器/串口的分频都按错的时钟算</td></tr>
+  </table>
+  </div>
+
+  <div class="note">
+    <b>为什么用 <code>mret</code> 进 main 而不是 <code>jal main</code></b>
+    <code>mret</code> 会从 <code>mepc</code> 取返回地址，并按 <code>mstatus</code> 里的位恢复中断使能。
+    启动代码写进去的 <code>0x88</code> = <code>1000_1000b</code>：bit3 是 <b>MIE</b>（全局中断使能），bit7 是 <b>MPIE</b>（暂存"进中断前的使能状态"）。
+    执行 <code>mret</code> 时硬件把 <code>MIE</code> 从 <code>MPIE</code> 恢复，于是进 main 的第一条指令开始，中断就是开着的、且状态是硬件给出的确定值 ——
+    不用你在 main 里手动 <code>enable</code>，也不用担心哪条路径忘了开。
+  </div>
+
+  <h2 id="clock">3. 细节拆解</h2>
+
+  <h3 id="sec4">3.1 时钟树：96MHz 是怎么来的</h3>
+  <p>芯片一出厂默认用内部 HSI（8MHz）。<code>SetSysClockTo96_HSE()</code> 做的事是：开外部晶振 HSE（也是 8MHz）→ 等它稳定 →
+      配 PLL 倍频 ×12 → 等 PLL 锁定 → 把系统时钟源切到 PLL。同时把三条总线的分频定下来。</p>
+
+  <div class="fig">
+    <canvas id="clkCv" data-h="300"></canvas>
+    <div class="cap">时钟树 · 拖动滑块改 PLL 倍频，看四条支路各自的频率</div>
+  </div>
+
+  <div class="card flat">
+    <div class="ctrl">
+      <div class="row"><label>PLL 倍频 ×N</label><input id="pll" type="range" min="4" max="18" step="1" value="12"><span class="val" data-for="pll" data-unit=""></span></div>
+    </div>
+    <div class="out" id="clkOut"></div>
+  </div>
+
+  <p>关键点在于 <b>APB1 是二分频的</b>：<code>RCC_PPRE1_DIV2</code>。所以 PCLK1 = 96 / 2 = <b>48MHz</b>，
+    而 APB2 不分频，PCLK2 = <b>96MHz</b>。到这里都还正常。坑在下一步：</p>
+
+  <div class="bad">
+    <b>APB1 分频不为 1 时，挂在 APB1 上的定时器时钟 = PCLK1 × 2</b>
+    这是 STM32/CH32 这一脉的硬件约定：定时器的计数时钟不是 PCLK1，而是 PCLK1 再乘 2（分频系数为 1 时才是 PCLK1 本身）。
+    所以 <code>TIM2/TIM3/TIM4 = 48 × 2 = 96MHz</code>，和 TIM1 一样快。
+    如果你按 48MHz 去算 TIM4 的 PSC，1ms 会变成 2ms —— 控制周期整整慢一倍，而且<b>不会有任何报错</b>。
+    <code>timer.c</code> 里专门写了这一句来处理它。
+  </div>
+
+  <div class="code" data-src="s-tclk" data-title="timer.c · 定时器时钟的算法  第 24–31 行"></div>
+
+  <h3 id="sec5">3.2 中断优先级：为什么同级不嵌套</h3>
+  <p><code>main()</code> 第一句就是 <code>NVIC_PriorityGroupConfig(NVIC_PriorityGroup_1)</code>。
+      这个 SDK 里两个分组是<b>编译期二选一</b>的：<code>ch32v20x_misc.h</code> 第 37 行写着 <code>INTSYSCR_INEST = INTSYSCR_INEST_EN</code>，
+      所以 <code>NVIC_PriorityGroup_1</code> 存在、<code>Group_0</code> 那一行根本没被编译。<b>本工程能写 Group_1，前提就是这个默认配置。</b><br>
+      <b>Group 0</b> = 关中断嵌套，此时抢占级只能填 0、子优先级 0~7；<b>Group 1</b> = 开嵌套，抢占级 0~1、子优先级 0~3。
+      打开嵌套以后，<b>高抢占级可以打断低抢占级</b>；同一抢占级之间只能排队 —— 后到的等先到的跑完。</p>
+
+  <div class="table-wrap">
+  <table>
+    <tr><th>中断</th><th>抢占级</th><th>子优先级</th><th>干什么</th><th>为什么这么排</th></tr>
+    <tr><td>TIM4</td><td>1</td><td>0</td><td>1ms 节拍、置 10ms 控制标志、心跳超时就硬关电机</td><td>最不能迟到的一路；它还要能在主循环卡死时救人</td></tr>
+    <tr><td>USART2</td><td>1</td><td>1</td><td>收一个字节进环形缓冲，发一个字节出缓冲</td><td>和 TIM4 <b>同一抢占级</b>，互相不能打断</td></tr>
+  </table>
+  </div>
+
+  <p>两个都设成 <b>preempt 1</b>，意味着谁也不能打断谁 —— 只有"两个同时挂起"时才由子优先级决定谁先跑（TIM4 的子优先级 0 更高）。
+    这样做是有意的：</p>
+  <ul>
+    <li>TIM4 的处理极短（加计数、置标志、比较一次心跳），只要几十条指令，让 USART2 等这一会儿没有影响；</li>
+    <li>USART2 的处理也短，但它会在 TXE 中断里连续吐字符。<b>如果让 USART2 抢占 TIM4</b>，一串蓝牙输出的时间就可能把 1ms 节拍推后；</li>
+    <li>反过来，如果让 TIM4 抢占 USART2，9600 波特率下一个字节要 1.04ms，TIM4 插进来只是让它晚几微秒，不影响接收。</li>
+  </ul>
+  <p>所以"同级不嵌套"在这里不是省事，而是把抖动控制在一个已知的范围内。真正的原则是：
+    <b>中断里只做"记录"，把"计算"留给主循环</b>。Control_Step 那一整套 PID 全在主循环里跑，中断只负责置一个标志。</p>
+
+  <h3 id="sec6">3.3 主循环：一个标志 + 两半时间</h3>
+  <p>循环体只有两种状态：有控制标志时跑控制，没有时跑通信和界面。这不是为了省代码，而是为了保证
+      <b>控制那一拍的开始时刻是准的</b> —— 如果 OLED 推屏和 PID 挤在同一拍里，控制周期会随屏幕内容变化。</p>
+
+  <div class="code" data-src="s-loop" data-title="main.c · 主循环  第 107–123 行"></div>
+
+  <p class="small muted">注意 <code>Sys_TakeCtrlFlag()</code> 里标志是"取走即清零"，而且只有 0/1 两个值 ——
+    如果某一拍 Control_Step 超过了 10ms，<b>不会补跑</b>，只会丢掉一拍。控制系统宁可少算一次，也不要追着补算（补算会让输出连续跳变）。</p>
+
+  <h3 id="sec7">3.4 1ms / 10ms 的时序长什么样</h3>
+  <p>下面这条时间轴是<b>示意</b>：每 1ms 一次 TIM4 中断，每第 10 次把 <code>s_ctrl_flag</code> 置 1；
+    主循环下一次循环看到它就取走，跑一次按键扫描 + Control_Step，剩下的时间给蓝牙和 OLED。</p>
+
+  <div class="fig">
+    <canvas id="tickCv" data-h="200"></canvas>
+    <div class="cap">1ms 节拍 → 10ms 控制标志 → 主循环取走（动画示意，不是实测波形）</div>
+  </div>
+
+  <div class="btnrow">
+    <button class="btn primary" id="tickPlay">暂停</button>
+    <span class="pill gray" id="tickNow">t = 0 ms</span>
+  </div>
+
+  <h3 id="sec8">3.5 心跳保护与看门狗：两道不同的保险</h3>
+  <div class="table-wrap">
+  <table>
+    <tr><th>机制</th><th>谁盯着谁</th><th>超时</th><th>超时后做什么</th><th>防的是什么</th></tr>
+    <tr><td>心跳</td><td>TIM4 中断盯着主循环</td><td>60ms（<code>CTRL_HEARTBEAT_MS</code>）</td><td><code>Motor_HardOff()</code>：PWM=0、STBY=0</td><td>主循环卡在某个 <code>while</code> 里（软件 I2C 死等、Flash 超时），电机还带着上一次的 PWM</td></tr>
+    <tr><td>看门狗</td><td>IWDG 盯着整个 CPU</td><td>约 1s</td><td>芯片复位，从头再跑一遍</td><td>程序跑飞、死循环、中断风暴 —— 连中断都不进了</td></tr>
+    <tr><td>HardFault</td><td>异常处理盯着一类错误</td><td>立即</td><td>先 <code>Motor_HardOff()</code>，再 <code>NVIC_SystemReset()</code></td><td>非法指令、非对齐访问、总线错误</td></tr>
+  </table>
+  </div>
+  <p>三者不重复：心跳是"软件活着但跑偏了"，看门狗是"软件连心跳都没了"，HardFault 是"CPU 自己知道出错了"。
+    <b>心跳比看门狗快 16 倍</b>，所以绝大多数卡死是心跳先救场，车只是停下来，不用复位重跑。</p>
+
+  <h2 id="manual">4. 手册 / 资料依据</h2>
+  <div class="table-wrap">
+  <table>
+    <tr><th>想确认什么</th><th>看哪里</th><th>关键内容</th></tr>
+    <tr><td>复位后 PC 从哪开始</td><td><code>Startup/startup_ch32v20x_D6.S</code></td><td><code>.init</code> 段里的 <code>_start</code>，一条 <code>j handle_reset</code></td></tr>
+    <tr><td>中断入口表怎么排</td><td>同一文件的 <code>.vector</code> 段</td><td>第 0 项是 <code>_start</code>，第 2 项 NMI，第 3 项 HardFault，后面是外设中断</td></tr>
+    <tr><td>96MHz 的 PLL 参数</td><td><code>User/system_ch32v20x.c</code> 的 <code>SetSysClockTo96_HSE()</code></td><td><code>RCC_PLLMULL12</code> + <code>RCC_PLLSRC_HSE</code>；注释直接写了 "PLLCLK = HSE * 12 = 96MHz (HSE=8MHZ)"</td></tr>
+    <tr><td>HSE 到底是多少</td><td><code>ch32v20x.h</code> 第 29–35 行</td><td>D8/D8W 是 32MHz，其它 CH32V203 是 8MHz</td></tr>
+    <tr><td>APB1 分频与定时器时钟的关系</td><td>参考手册的 RCC 章节（"APB1 预分频"与"定时器时钟"两小节）</td><td>分频系数 ≠1 时定时器时钟 = PCLK1×2</td></tr>
+    <tr><td>TIM4 时基怎么算</td><td>参考手册的通用定时器章节（时基单元）</td><td>f = CK_CNT / (PSC+1) / (ARR+1)</td></tr>
+    <tr><td>IWDG 的时间</td><td>参考手册的独立看门狗章节 + <code>ch32v20x_iwdg.h</code></td><td>时钟源 LSI，预分频 64，重装值决定溢出时间</td></tr>
+    <tr><td>NVIC/PFIC 优先级分组</td><td><code>Peripheral/inc/ch32v20x_misc.h</code> 第 37 行、第 58–63 行</td><td><code>INTSYSCR_INEST</code> 决定编译出哪一档：Group 0 = CSR-0x804 bit1 = 0（关嵌套），Group 1 = 开嵌套</td></tr>
+  </table>
+  </div>
+
+  <h2 id="calc">5. 关键计算</h2>
+
+  <h3 id="sec9">5.1 96MHz、48MHz、96MHz</h3>
+  <div class="out" style="margin:12px 0">
+HSE = 8MHz（ch32v20x.h: 非 D8 系列）
+PLL  = HSE × PLLMULL12 = 8 × 12 = 96MHz
+SYSCLK = PLL = 96MHz
+
+AHB  ÷1  → HCLK  = 96MHz
+APB2 ÷1  → PCLK2 = 96MHz   → TIM1 计数时钟 = 96MHz
+APB1 ÷2  → PCLK1 = 48MHz   → TIM2/3/4 计数时钟 = 48 × 2 = 96MHz
+</div>
+
+  <h3 id="sec10">5.2 TIM4 的 1ms：PSC 和 ARR 各是多少</h3>
+  <div class="out" style="margin:12px 0">
+目标：每 1ms 溢出一次（更新中断）
+
+CK_CNT = 96MHz / (PSC + 1)     先分到 1MHz，方便算
+        取 PSC = 95  →  CK_CNT = 96 000 000 / 96 = 1 000 000 Hz
+
+溢出频率 = CK_CNT / (ARR + 1)
+        取 ARR = 999 →  1 000 000 / 1000 = 1000 Hz = 1kHz
+        周期 = 1 / 1000 = 1ms                       ✓
+
+代码里写成 (tclk / 1000000 - 1) 和 (1000 - 1)，就是为了改主频时不用手改这两个数。
+</div>
+
+  <h3 id="sec11">5.3 从 1ms 到 10ms 控制周期</h3>
+  <div class="out" style="margin:12px 0">
+TIM4 中断里：
+    s_ms++                        每 1ms 一次
+    if (++s_ctrl_div >= CONTROL_MS) { s_ctrl_div = 0; s_ctrl_flag = 1; }
+
+CONTROL_MS = 10
+  → 每 10 次中断置一次标志 = 每 10ms 一拍 = 100Hz
+
+为什么控制周期不能更快：灰度一帧就要 8 路 × (25µs 建立 + 3 次 ADC×21µs) ≈ 0.8ms，
+加上编码器、陀螺、PID、OLED，一拍大约 2~3ms。10ms 留了 3 倍余量。
+为什么不能更慢：速度环 100Hz 才能压住 12V 电机 ±5% 的转速波动；20Hz 会明显"一顿一顿"。
+</div>
+
+  <h3 id="sec12">5.4 看门狗真的是 1 秒吗</h3>
+  <div class="out" style="margin:12px 0">
+IWDG 时钟 = LSI（内部低速振荡器，标称约 40kHz）
+预分频 = 64        →  计数频率 = 40000 / 64 = 625 Hz
+重装值 = 625       →  溢出时间 = 625 / 625 = 1.0s
+
+注意：LSI 是 RC 振荡器，实际频率在手册给的范围内有偏差（常见 ±10% 以上），
+所以这个 1s 只是"大约 1s"。要精确计时不能用 IWDG，要用外部晶振驱动的定时器。
+</div>
+
+  <h3 id="sec13">5.5 主循环的时间预算</h3>
+  <div class="table-wrap">
+  <table>
+    <tr><th>一段</th><th>估算耗时</th><th>说明</th></tr>
+    <tr><td>Key_Scan + HandleKeys</td><td>&lt;0.05ms</td><td>只读 4 个 <code>INDR</code> 位</td></tr>
+    <tr><td>Control_Step（含 Gray_Update）</td><td>1~3ms</td><td>灰度 0.8ms 是主要开销，串口打印会临时变长</td></tr>
+    <tr><td>UI_Task（推 1 页 OLED）</td><td>~2ms</td><td>128 字节 × 8 页 = 1024 字节软件 I2C</td></tr>
+    <tr><td>Shell_Task</td><td>&lt;0.1ms</td><td>只处理已经在缓冲里的字符</td></tr>
+    <tr><td>Led_Task + 喂狗</td><td>~0.01ms</td><td>两个寄存器写</td></tr>
+    <tr><td><b>合计</b></td><td><b>3~5ms / 10ms</b></td><td>还有一半余量，所以 OLED 不会拖慢控制</td></tr>
+  </table>
+  </div>
+
+  <h2 id="order">6. 逐段讲解：main() 的初始化顺序</h2>
+  <p>下面这 18 步就是 <code>main()</code> 的真实顺序。<b>点任意一步</b>，看"如果删掉它 / 把它挪到后面"会发生什么。</p>
+
+  <div class="btnrow" id="initList"></div>
+  <div class="out" id="initOut" style="min-height:96px"></div>
+
+  <h3 id="sec14">6.1 三条不能动的规矩</h3>
+  <div class="steps">
+    <li><b>电机相关永远排第一</b><br>
+      <code>Params_Default()</code> 先给 g_par 一份安全的限幅/死区，<code>Motor_Init()</code> 再把 STBY 拉低、PWM 清 0。
+      在这之前不能初始化任何会"输出"的东西 —— 因为从复位到这一行之间，TB6612 的 STBY 是浮空的。
+    </li>
+    <li><b>"用谁"之前必须先"初始化谁"</b><br>
+      <code>Sys_DelayUs()</code> 读的是 <code>TIM4-&gt;CNT</code>。TIM4 没启动，CNT 不动，那个 <code>while (pass &lt; us)</code> 就是死循环。
+      而 <code>Gray_Init()</code> 里的校准超时、<code>OLED_Init()</code> 里的上电等待，全都依赖它 —— 所以 <code>Sys_Init()</code> 必须排在它们前面。
+    </li>
+    <li><b>读参数要在"用参数"之前，打印状态要在"状态确定"之后</b><br>
+      <code>Params_Load()</code> 用 Flash 覆盖默认值，必须在 Control 真正开始跑之前；
+      <code>Banner()</code> 要问 <code>Imu_Ok()</code> 和 <code>OLED_Ok()</code>，所以只能放在 <code>Imu_Init()</code>、<code>UI_Init()</code> 之后。
+    </li>
+  </div>
+
+  <h3 id="sec15">6.2 为什么 Params_Default 在 Motor_Init 之前</h3>
+  <p><code>g_par</code> 是全局结构体，上电时被 .bss 清零 —— 也就是说 <code>pwm_lim = 0</code>、<code>slew = 0</code>。
+      <code>Motor_Init()</code> 自己不读参数，但它初始化完之后，<b>任何一次 <code>Motor_Set()</code> 都会经过 <code>Shape()</code>，而 Shape 会读这两个值</b>。
+      限幅 0 意味着输出恒等于 0（车不动），斜率 0 意味着输出永远停在 0（也是不动）。所以这一句必须在第一次给速度之前，
+      放在 <code>Motor_Init()</code> 前面是最省心的做法。</p>
+  <div class="code" data-src="s-main-init" data-title="main.c · 初始化顺序  第 78–105 行"></div>
+
+  <h3 id="sec16">6.3 按键那一段：为什么运行中只认 KEY2</h3>
+  <p>按键扫描在 10ms 分支里跑，但处理逻辑要分状态：跑起来之后，除了"停车"以外的键一律不理。
+      如果运行中还能改模式，状态机会在 <code>ST_RUN</code> 里被切走，<code>Enter()</code> 复位变量，车就会以一个空的状态继续跑。</p>
+  <div class="code" data-src="s-keys" data-title="main.c · HandleKeys()  第 54–76 行"></div>
+
+  <h3 id="sec17">6.4 Sys_Init：为什么先算时钟再写 PSC</h3>
+  <p>这里没有硬编码 PSC，而是先 <code>RCC_GetClocksFreq()</code> 读回真实频率，再算。好处是以后把主频改成 120MHz，
+      这一句照样对 —— 定时器节拍不会跟着错。</p>
+  <div class="code" data-src="s-sysinit" data-title="timer.c · Sys_Init()  第 17–46 行"></div>
+
+  <h3 id="sec18">6.5 中断服务：只做三件事</h3>
+  <p>清标志、加计数、置标志；外加一次心跳检查。<b>没有浮点、没有循环、没有函数调用除了 Motor_HardOff</b>。</p>
+  <div class="code" data-src="s-isr" data-title="timer.c · TIM4_IRQHandler()  第 48–67 行"></div>
+  <div class="note">
+    <b>为什么 Motor_HardOff 敢在中断里调</b>
+    它只写寄存器和 IO（<code>CH1CVR</code>、<code>BCR</code>），不调库函数、不等任何标志，所以不会在中断里卡住。
+    这正是把"保护"写成这个函数的原因 —— <a href="m-motor.html">电机那一页</a>里也是同一个理由。
+  </div>
+
+  <h3 id="sec19">6.6 看门狗：最后一个初始化</h3>
+  <p>放在 <code>Banner()</code> 之后是有意的。看门狗一旦开动，后面任何一步卡住都会变成"上电反复重启"，
+      而重启现象会把真正的问题藏起来。先让所有初始化跑通，最后才上锁。</p>
+  <div class="code" data-src="s-iwdg" data-title="timer.c · 看门狗  第 104–114 行"></div>
+  <p class="small muted">另外注意：<code>Sys_DelayMs()</code> 里每圈都喂狗。这看起来像"作弊"，其实是对的 ——
+    延时是<b>已知的等待</b>，不是卡死；看门狗要防的是"不可预期的卡死"。</p>
+
+  <h3 id="sec20">6.7 程序跑飞时先断电再复位</h3>
+  <div class="code" data-src="s-fault" data-title="ch32v20x_it.c · NMI / HardFault  第 20–39 行"></div>
+  <p><code>NVIC_SystemReset()</code> 会重启芯片，但重启需要时间，而这段时间电机还在按上一次的 PWM 转。
+      先 <code>Motor_HardOff()</code> 把 STBY 拉低，车立刻失去动力，然后再复位 —— 顺序反过来就是"复位过程中车冲出去"。</p>
+
+  <h2 id="start">7. 你自己怎么上手</h2>
+  <p>这一页的内容没法靠读代码验证，必须让板子告诉你。7 步，每步都有能看见的现象。</p>
+
+  <div class="steps">
+    <li><b>先看它有没有跑起来</b><br>
+      上电，串口接 9600。如果收到 Banner（<code>==== 嘻哈队 循迹小车 ====</code>），说明启动链、时钟、串口全通了。
+      没收到先查波特率，再查 PA2/PA3 有没有接反。
+    </li>
+    <li><b>验证主频真的是 96MHz</b><br>
+      在 <code>Banner()</code> 里临时加一行打印 <code>SystemCoreClock</code>。应该是 96000000。
+      顺便打印 <code>RCC_GetClocksFreq()</code> 的 PCLK1/PCLK2，确认是 48M / 96M。
+    </li>
+    <li><b>验证 1ms 节拍</b><br>
+      把 LED 设成每 500ms 翻转一次（<code>if (Sys_Millis() % 500 &lt; 5) ...</code>），用秒表掐 10 个周期。
+      偏得离谱就回去看 PSC 有没有按 PCLK1×2 算。
+    </li>
+    <li><b>验证 10ms 控制标志</b><br>
+      在 <code>Control_Step()</code> 开头对一个 IO 翻转，用示波器量：应该是 50Hz 方波（10ms 周期，5ms 高 5ms 低）。
+      量到 25Hz 就说明某一拍超时丢标志了。
+    </li>
+    <li><b>验证心跳保护</b><br>
+      临时在 <code>Control_Step()</code> 里加 <code>while(1);</code>，发车。车应该在 60ms 内断电停下，而不是带着 PWM 一直冲。
+      <b>测完马上删掉</b>。
+    </li>
+    <li><b>验证看门狗</b><br>
+      临时把 <code>Sys_WatchdogFeed()</code> 注释掉。板子应该每秒左右复位一次（LED 心跳会一直重来）。
+      再恢复。
+    </li>
+    <li><b>验证 HardFault</b><br>
+      临时写一个空指针赋值。串口会断，但车不会动 —— 因为 <code>HardFault_Handler</code> 第一句就是断电机。
+    </li>
+  </div>
+
+  <h2 id="ex">8. 小练习</h2>
+  <div class="card flat">
+    <p><b>题 1</b>　把主频从 96MHz 改成 72MHz（<code>SYSCLK_FREQ_72MHz_HSE</code>），
+      列出<b>必须</b>跟着改的地方和<b>不用</b>改的地方，并说明理由。</p>
+    <p><b>题 2</b>　有人把 <code>s_ctrl_flag = 1;</code> 改成了 <code>s_ctrl_flag++;</code>，
+      主循环里改成 <code>if (s_ctrl_flag) { s_ctrl_flag--; ... }</code>。这算改进还是退步？</p>
+    <p><b>题 3</b>　如果 <code>SystemInit()</code> 里 HSE 起振失败（晶振虚焊），程序会怎么样？</p>
+  </div>
+
+  <details>
+    <summary>展开参考答案</summary>
+    <p><b>题 1</b>　<b>不用改</b>：<code>timer.c</code> 里的 PSC 是用 <code>RCC_GetClocksFreq()</code> 现算的；
+      <code>motor.c</code> 里的 ARR 也是用 <code>clk.PCLK2_Frequency</code> 现算的；所有以 ms 为单位的超时都是按 <code>s_ms</code> 计的。
+      <b>必须改 / 必须查</b>：① <code>SystemCoreClock</code> 由宏决定，改宏即可（<code>system_ch32v20x.c</code> 第 25 行附近）；
+      ② <code>Shape()</code> 里的斜率是"每 10ms 变化 %"，控制周期没变就不用改；
+      ③ 串口波特率 —— <code>USART_Init()</code> 用 <code>PCLK1</code> 现算 BRR，也不用改；
+      ④ 唯一要留意的是 <b>Flash 访问</b>和 <b>ADC 时钟</b>：ADC 是 <code>PCLK2/8</code>，96→72 时 ADCCLK 从 12MHz 变成 9MHz，采样会变慢一点点，采样时间不用改。
+      结论：这个工程在 72MHz 下基本"改一个宏就能跑"，因为所有时间常数都是从时钟反算的。
+    </p>
+    <p><b>题 2</b>　<b>退步</b>。改成计数器以后，如果某一拍 Control_Step 花了 30ms，主循环会连着取走 3 个标志、
+      连跑 3 次控制 —— 但每次读到的编码器增量都是"这 30ms 的总量"，等于把同一段位移算三遍，
+      速度环会看到 3 倍误差，输出直接顶到限幅。原来的 0/1 标志是"合并"语义：慢了就少算一拍，绝不补算。
+      实时控制里，<b>丢拍比补拍安全</b>。
+    </p>
+    <p><b>题 3</b>　<code>SetSysClockTo96_HSE()</code> 里 <code>HSEStatus</code> 会是 0，整个 <code>if</code> 块被跳过，
+      函数直接返回 —— <b>芯片继续用 HSI 8MHz 跑</b>，而 <code>SystemCoreClock</code> 变量仍然是 96000000。
+      后果：所有基于 <code>SystemCoreClock</code> 的延时会慢 12 倍，TIM4 的 1ms 会变成 12ms，串口波特率全错。
+      SDK 的注释里写着"User can add here some code to deal with this error"，就是提醒你在这里加一个故障提示。
+    </p>
+  </details>
+
+  <h2 id="verify">9. 怎么验证</h2>
+  <ul class="checks">
+    <li><input type="checkbox" id="b1"><label for="b1">上电后串口能收到完整 Banner，且第一行是 <code>====</code>（说明 <code>BT_Init</code> 在 <code>Banner</code> 之前）</label></li>
+    <li><input type="checkbox" id="b2"><label for="b2">打印 <code>SystemCoreClock</code> = 96000000，PCLK1 = 48000000，PCLK2 = 96000000</label></li>
+    <li><input type="checkbox" id="b3"><label for="b3">LED 心跳周期误差小于 5%（用秒表掐 10 个周期）</label></li>
+    <li><input type="checkbox" id="b4"><label for="b4">某个 GPIO 在 <code>Control_Step()</code> 开头翻转，示波器量到 50Hz 方波（10ms 周期）</label></li>
+    <li><input type="checkbox" id="b5"><label for="b5">在 <code>Control_Step()</code> 里插 <code>while(1);</code>，发车后 60ms 内断电停止</label></li>
+    <li><input type="checkbox" id="b6"><label for="b6">注释掉喂狗，板子约 1s 复位一次；恢复后正常</label></li>
+    <li><input type="checkbox" id="b7"><label for="b7">故意写空指针，车不动（HardFault 里先断电机）</label></li>
+    <li><input type="checkbox" id="b8"><label for="b8">拔掉蓝牙模块，程序照常跑（USART2 不会因为没模块而死等）</label></li>
+  </ul>
+
+  <h2 id="pit">10. 踩过的坑</h2>
+  <div class="table-wrap">
+  <table>
+    <tr><th>现象</th><th>原因</th><th>这段代码怎么解决的</th></tr>
+    <tr><td>程序卡在第一个延时里，永远进不到 main 后面</td><td><code>Sys_DelayUs()</code> 读 <code>TIM4-&gt;CNT</code>，但 TIM4 还没启动，CNT 不计数</td><td><code>Sys_Init()</code> 排在所有用到延时的初始化之前</td></tr>
+    <tr><td>控制周期实际是 20ms，不是 10ms</td><td>PCLK1 二分频后忘了"定时器时钟 = PCLK1×2"，PSC 按 48MHz 算</td><td><code>tclk = (PCLK1 == HCLK) ? PCLK1 : PCLK1*2</code></td></tr>
+    <tr><td>改了主频之后，延时、串口、PWM 全乱</td><td>某处硬编码了 96MHz</td><td>本工程所有分频都用 <code>RCC_GetClocksFreq()</code> 现算</td></tr>
+    <tr><td>主循环卡在软件 I2C 里，车带着 PWM 一直冲</td><td>从机不响应时 SCL/SDA 死等</td><td>TIM4 里的心跳保护 60ms 直接 <code>Motor_HardOff()</code></td></tr>
+    <tr><td>上电后每 1 秒重启一次</td><td>看门狗开得太早，后面某个初始化卡住</td><td><code>Sys_WatchdogInit()</code> 放在所有初始化最后</td></tr>
+    <tr><td>HardFault 之后车还在转</td><td>处理器只负责复位，不会关外设</td><td><code>HardFault_Handler()</code> 第一句 <code>Motor_HardOff()</code></td></tr>
+    <tr><td>蓝牙偶尔丢字符</td><td>USART2 中断被更高级的中断挡太久，接收寄存器溢出</td><td>两个中断同抢占级、都极短；且中断里只搬字节，不做解析</td></tr>
+    <tr><td>上电瞬间轮子抖一下</td><td>从复位到 <code>Motor_Init()</code> 之间 STBY 是浮空的</td><td><code>Motor_Init()</code> 是第一个外设初始化，且先 BCR 再配置</td></tr>
+  </table>
+  </div>
+
+  <div class="card flat">
+    <h3 style="margin-top:0" id="sec21">下一步</h3>
+    <p class="small">启动链和主循环看完，接下来两条路：想搞清"这些寄存器长什么样"，去
+      <a href="chip.html">芯片手册导读</a>；想搞清"这些线接在哪"，去
+      <a href="hardware.html">硬件接线与电源</a>。</p>
+  </div>
+
+</div>
+</main>
+
+<!-- ==================== 代码源 ==================== -->
+<script type="text/plain" id="s-start">
+	.section	.init,"ax",@progbits
+	.global	_start
+	.align	1
+_start:
+	j	handle_reset
+</script>
+
+<script type="text/plain" id="s-vector">
+    .section    .vector,"ax",@progbits
+    .align  1
+_vector_base:
+    .option norvc;
+    .word   _start
+    .word   0
+    .word   NMI_Handler                /* NMI */
+    .word   HardFault_Handler          /* Hard Fault */
+    .word   0
+    .word   Ecall_M_Mode_Handler       /* Ecall M Mode */
+    .word   0
+    .word   0
+    .word   Ecall_U_Mode_Handler       /* Ecall U Mode */
+    .word   Break_Point_Handler        /* Break Point */
+    .word   0
+    .word   0
+    .word   SysTick_Handler            /* SysTick */
+    .word   0
+    .word   SW_Handler                 /* SW */
+    .word   0
+</script>
+
+<script type="text/plain" id="s-reset">
+handle_reset:
+.option push 
+.option	norelax 
+	la gp, __global_pointer$
+.option	pop 
+1:
+	la sp, _eusrstack 
+2:
+/* Load data section from flash to RAM */
+	la a0, _data_lma
+	la a1, _data_vma
+	la a2, _edata
+	bgeu a1, a2, 2f
+1:
+	lw t0, (a0)
+	sw t0, (a1)
+	addi a0, a0, 4
+	addi a1, a1, 4
+	bltu a1, a2, 1b
+2:
+/* Clear bss section */
+	la a0, _sbss
+	la a1, _ebss
+	bgeu a0, a1, 2f
+1:
+	sw zero, (a0)
+	addi a0, a0, 4
+	bltu a0, a1, 1b
+2:
+/* Configure pipelining and instruction prediction */
+    li t0, 0x1f
+    csrw 0xbc0, t0
+/* Enable interrupt nesting and hardware stack */
+	li t0, 0x3
+	csrw 0x804, t0
+/* Enable global interrupt and configure privileged mode */
+   	li t0, 0x88
+   	csrw mstatus, t0
+/* Configure the interrupt vector table recognition mode and entry address mode */
+ 	la t0, _vector_base
+    ori t0, t0, 3
+	csrw mtvec, t0
+
+    jal  SystemInit
+	la t0, main
+	csrw mepc, t0
+	mret
+</script>
+
+<script type="text/plain" id="s-tclk">
+    RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM4, ENABLE);
+    RCC_GetClocksFreq(&clk);
+    /* APB1 分频不为 1 时, 定时器时钟 = PCLK1 x 2 */
+    tclk = (clk.PCLK1_Frequency == clk.HCLK_Frequency) ? clk.PCLK1_Frequency
+                                                       : clk.PCLK1_Frequency * 2;
+
+    tb.TIM_Prescaler     = (uint16_t)(tclk / 1000000UL - 1);   /* 1MHz */
+    tb.TIM_Period        = 1000 - 1;                           /* 1ms */
+</script>
+
+<script type="text/plain" id="s-main-init">
+int main(void)
+{
+    uint8_t loaded;
+
+    NVIC_PriorityGroupConfig(NVIC_PriorityGroup_1);    /* 这个 SDK 只有 Group 0/1 */
+    SystemCoreClockUpdate();
+
+    /* 1. 电机第一个初始化: STBY 拉低, PWM=0, 上电绝不窜车 */
+    Params_Default();                   /* 先给电机层一份安全的限幅/死区 */
+    Motor_Init();
+
+    /* 2. 系统节拍 + 其它外设 */
+    Sys_Init();
+    Led_Init();
+    Key_Init();
+    BT_Init();
+    Encoder_Init();
+    Gray_Init();
+
+    loaded = Params_Load();             /* Flash 有就用 Flash 的 */
+    Imu_Init();
+    UI_Init();
+    Control_Init();
+    Shell_Init();
+
+    Banner(loaded);
+    Gray_Update();
+    Sys_WatchdogInit();
+</script>
+
+<script type="text/plain" id="s-loop">
+    while (1)
+    {
+        if (Sys_TakeCtrlFlag())
+        {
+            Key_Scan();
+            HandleKeys();
+            Control_Step();             /* 内部会刷新心跳 */
+        }
+        else
+        {
+            Shell_Task();
+            UI_Task();                  /* 最多推 1 页 OLED (~2ms) */
+        }
+        Led_Task();
+        Sys_WatchdogFeed();
+    }
+}
+</script>
+
+<script type="text/plain" id="s-keys">
+static void HandleKeys(void)
+{
+    uint8_t st = Control_State();
+    uint8_t k1 = Key_Get(0), k2 = Key_Get(1), k3 = Key_Get(2), k4 = Key_Get(3);
+
+    /* KEY2: 运行中任何时候都能停 (最高优先级) */
+    if (k2 == KEY_SHORT || k2 == KEY_LONG)
+    {
+        if (st == ST_RUN || st == ST_ARM || st == ST_TEST || st == ST_SPIN) Control_Stop();
+        else Control_Start(Control_GetMode());
+        return;
+    }
+    if (st == ST_RUN || st == ST_ARM || st == ST_TEST || st == ST_SPIN) return;   /* 跑的时候别的键不理 */
+
+    if (k1 == KEY_SHORT)
+    {
+        uint8_t m = Control_GetMode();
+        Control_SetMode((uint8_t)(m % 4 + 1));
+    }
+    if (k3 == KEY_SHORT) Control_SpeedStep();
+    if (k4 == KEY_SHORT) UI_NextPage();
+    if (k4 == KEY_LONG)  Control_CalStart();
+}
+</script>
+
+<script type="text/plain" id="s-sysinit">
+void Sys_Init(void)
+{
+    TIM_TimeBaseInitTypeDef tb = {0};
+    NVIC_InitTypeDef nv = {0};
+    RCC_ClocksTypeDef clk;
+    uint32_t tclk;
+
+    RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM4, ENABLE);
+    RCC_GetClocksFreq(&clk);
+    /* APB1 分频不为 1 时, 定时器时钟 = PCLK1 x 2 */
+    tclk = (clk.PCLK1_Frequency == clk.HCLK_Frequency) ? clk.PCLK1_Frequency
+                                                       : clk.PCLK1_Frequency * 2;
+
+    tb.TIM_Prescaler     = (uint16_t)(tclk / 1000000UL - 1);   /* 1MHz */
+    tb.TIM_Period        = 1000 - 1;                           /* 1ms */
+    tb.TIM_CounterMode   = TIM_CounterMode_Up;
+    tb.TIM_ClockDivision = TIM_CKD_DIV1;
+    TIM_TimeBaseInit(TIM4, &tb);
+
+    TIM_ClearITPendingBit(TIM4, TIM_IT_Update);
+    TIM_ITConfig(TIM4, TIM_IT_Update, ENABLE);
+
+    nv.NVIC_IRQChannel                   = TIM4_IRQn;
+    nv.NVIC_IRQChannelPreemptionPriority = 1;
+    nv.NVIC_IRQChannelSubPriority        = 0;
+    nv.NVIC_IRQChannelCmd                = ENABLE;
+    NVIC_Init(&nv);
+
+    TIM_Cmd(TIM4, ENABLE);
+}
+</script>
+
+<script type="text/plain" id="s-isr">
+void TIM4_IRQHandler(void)
+{
+    if (TIM_GetITStatus(TIM4, TIM_IT_Update) != RESET)
+    {
+        TIM_ClearITPendingBit(TIM4, TIM_IT_Update);
+        s_ms++;
+
+        if (++s_ctrl_div >= CONTROL_MS)
+        {
+            s_ctrl_div = 0;
+            s_ctrl_flag = 1;
+        }
+
+        /* ★ 心跳保护: 主循环卡死(比如 I2C 死等)时, 电机不能带着最后一次 PWM 一直冲 */
+        if (Motor_IsEnabled() && (uint32_t)(s_ms - s_last_beat) > CTRL_HEARTBEAT_MS)
+        {
+            Motor_HardOff();
+        }
+    }
+}
+</script>
+
+<script type="text/plain" id="s-iwdg">
+void Sys_WatchdogInit(void)
+{
+    /* LSI ~40kHz / 64 = 625Hz, 重装 625 -> 约 1s */
+    IWDG_WriteAccessCmd(IWDG_WriteAccess_Enable);
+    IWDG_SetPrescaler(IWDG_Prescaler_64);
+    IWDG_SetReload(625);
+    IWDG_ReloadCounter();
+    IWDG_Enable();
+}
+
+void Sys_WatchdogFeed(void) { IWDG_ReloadCounter(); }
+</script>
+
+<script type="text/plain" id="s-fault">
+void NMI_Handler(void)
+{
+    Motor_HardOff();
+    while (1)
+    {
+    }
+}
+
+/*********************************************************************
+ * @fn      HardFault_Handler
+ * @brief   程序跑飞: 先把电机断掉 (STBY=0), 再复位
+ */
+void HardFault_Handler(void)
+{
+    Motor_HardOff();
+    NVIC_SystemReset();
+    while (1)
+    {
+    }
+}
+</script>
+
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  var $=Site.$, $$=Site.$$, fmt=Site.fmt;
+
+  /* ================= 时钟树画布 ================= */
+  function drawClk(n){
+    var cv=$('#clkCv'); if(!cv) return;
+    var dpr=window.devicePixelRatio||1;
+    var W=cv.clientWidth||760, s=W/760, H=Math.round(300*s);
+    cv.width=W*dpr; cv.height=H*dpr; cv.style.height=H+'px';
+    var ctx=cv.getContext('2d');
+    ctx.setTransform(dpr,0,0,dpr,0,0); ctx.clearRect(0,0,W,H);
+    ctx.scale(s,s);
+
+    var sysclk=8*n, pclk1=sysclk/2, pclk2=sysclk, hclk=sysclk;
+
+    function box(x,y,w,h,t,v,c){
+      ctx.beginPath();
+      var r=8;
+      ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r);
+      ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath();
+      ctx.fillStyle='rgba(20,28,40,.95)'; ctx.fill();
+      ctx.strokeStyle=c||'#2f3d55'; ctx.lineWidth=1.6; ctx.stroke();
+      ctx.textAlign='center'; ctx.textBaseline='middle';
+      ctx.font='11.5px Consolas,monospace'; ctx.fillStyle='#9fb0c8';
+      ctx.fillText(t, x+w/2, y+h/2-8);
+      ctx.font='bold 13px Consolas,monospace'; ctx.fillStyle=c||'#e6edf7';
+      ctx.fillText(v, x+w/2, y+h/2+9);
+    }
+    function wire(x1,y1,x2,y2,c){
+      ctx.strokeStyle=c||'#334155'; ctx.lineWidth=1.5;
+      ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
+    }
+    function tag(x,y,t,c){
+      ctx.textAlign='left'; ctx.textBaseline='middle';
+      ctx.font='10.5px Consolas,monospace'; ctx.fillStyle=c||'#5d7189';
+      ctx.fillText(t,x,y);
+    }
+
+    /* 第一列：HSE -> PLL -> SYSCLK */
+    box(20,120,110,48,'HSE 晶振','8 MHz','#38bdf8');
+    wire(130,144,176,144,'#38bdf8');
+    tag(136,134,'×N');
+    box(176,120,140,48,'PLL ×'+n, fmt(sysclk,0)+' MHz','#38bdf8');
+    wire(316,144,356,144,'#38bdf8');
+    box(356,120,130,48,'SYSCLK', fmt(sysclk,0)+' MHz','#818cf8');
+
+    /* 三条支路 */
+    var ys=[46,144,242];
+    wire(486,144,520,144,'#818cf8');
+    wire(520,46,520,242,'#818cf8');
+    wire(520,46,556,46,'#818cf8');
+    wire(520,144,556,144,'#818cf8');
+    wire(520,242,556,242,'#818cf8');
+
+    box(556,26,178,40,'AHB ÷1 → HCLK', fmt(hclk,0)+' MHz','#34d399');
+    box(556,124,178,40,'APB2 ÷1 → PCLK2', fmt(pclk2,0)+' MHz','#34d399');
+    box(556,222,178,40,'APB1 ÷2 → PCLK1', fmt(pclk1,0)+' MHz','#fbbf24');
+
+    /* 定时器时钟 */
+    ctx.textAlign='left'; ctx.textBaseline='middle';
+    ctx.font='11px Consolas,monospace';
+    ctx.fillStyle='#34d399';
+    ctx.fillText('TIM1 = PCLK2 = '+fmt(pclk2,0)+' MHz', 20, 272);
+    ctx.fillStyle='#fbbf24';
+    ctx.fillText('TIM2/3/4 = PCLK1 × 2 = '+fmt(pclk1*2,0)+' MHz', 300, 272);
+    ctx.fillStyle='#5d7189';
+    ctx.font='10.5px Consolas,monospace';
+    ctx.fillText('（APB1 ÷2 ≠ 1，所以定时器时钟要乘 2）', 300, 290);
+  }
+
+  function clkOut(n){
+    var sysclk=8*n, pclk1=sysclk/2;
+    var psc=Math.round(pclk1*2/1e6)-1, arr=999;
+    var real=(pclk1*2)/((psc+1)*(arr+1));
+    var pwmArr=Math.round(sysclk/20000)-1;
+    $('#clkOut').innerHTML=
+      '<span class="k">HSE</span> = 8 MHz   <span class="k">PLLMULL</span> = '+n+'\n'+
+      '<span class="k">SYSCLK</span> = 8 × '+n+' = <b>'+fmt(sysclk,0)+' MHz</b>\n'+
+      '<span class="k">HCLK</span> = '+fmt(sysclk,0)+' MHz   <span class="k">PCLK2</span> = '+fmt(sysclk,0)+' MHz   <span class="k">PCLK1</span> = '+fmt(pclk1,0)+' MHz\n'+
+      '<span class="k">TIM4</span> = PCLK1×2 = '+fmt(pclk1*2,0)+' MHz → PSC='+psc+' ARR='+arr+' → '+fmt(real,2)+' kHz\n'+
+      '<span class="k">TIM1</span> = PCLK2 = '+fmt(sysclk,0)+' MHz → 20kHz 的 ARR = '+pwmArr+'\n'+
+      (n===12 ? '\n<b>← 当前工程就是这一档（96MHz）</b>' : '\n<span class="k">注意：改了这一档，Timer/PWM/串口的分频会全部跟着变。</span>');
+  }
+  Site.on('pll', function(v){ drawClk(v); clkOut(v); });
+  drawClk(12); clkOut(12);
+
+  /* ================= 1ms / 10ms 时序动画 ================= */
+  var t=0, playing=true, last=0;
+  var cv2=$('#tickCv');
+  function drawTick(){
+    if(!cv2) return;
+    var dpr=window.devicePixelRatio||1;
+    var W=cv2.clientWidth||760, H=+cv2.getAttribute('data-h')||200;
+    if(cv2._w!==W || cv2._h!==H){
+      cv2.width=W*dpr; cv2.height=H*dpr; cv2.style.height=H+'px';
+      cv2._w=W; cv2._h=H;
+    }
+    var ctx=cv2.getContext('2d');
+    ctx.setTransform(dpr,0,0,dpr,0,0); ctx.clearRect(0,0,W,H);
+
+    var padL=100, padR=14, x0=padL, x1=W-padR;
+    var win=40, t0=t-win;
+    function X(ms){ return x0 + (ms-t0)/win*(x1-x0); }
+
+    var B=[{y:22,t:'TIM4 1ms 中断'},{y:72,t:'s_ctrl_flag'},{y:124,t:'主循环'}];
+    ctx.textAlign='right'; ctx.textBaseline='middle';
+    ctx.font='10.5px Consolas,monospace';
+    B.forEach(function(b){
+      ctx.fillStyle='#6c7f9a';
+      ctx.fillText(b.t, padL-10, b.y+13);
+      ctx.strokeStyle='#1b2534'; ctx.lineWidth=1;
+      ctx.beginPath(); ctx.moveTo(x0,b.y+30); ctx.lineTo(x1,b.y+30); ctx.stroke();
+    });
+
+    /* 1ms 刻度 */
+    for(var k=Math.ceil(t0); k<=t; k++){
+      var big=(k%10===0);
+      ctx.fillStyle = big? '#38bdf8':'#2f3d55';
+      ctx.fillRect(X(k), big?20:26, big?2:1, big?22:12);
+      if(big){
+        ctx.fillStyle='#5d7189'; ctx.font='9px Consolas,monospace';
+        ctx.textAlign='center'; ctx.textBaseline='top';
+        ctx.fillText(k+'ms', X(k), 44);
+      }
+    }
+    /* 10ms 标志：置起后一直保持，直到主循环取走 */
+    for(var j=Math.ceil(t0/10)*10; j<=t; j+=10){
+      var xa=X(j), xb=X(Math.min(j+3,t)), wf=Math.max(2,xb-xa);
+      ctx.fillStyle='rgba(56,189,248,.35)'; ctx.fillRect(xa,76,wf,22);
+      ctx.strokeStyle='#38bdf8'; ctx.lineWidth=1; ctx.strokeRect(xa,76,wf,22);
+    }
+    /* 主循环 */
+    for(var j2=Math.ceil(t0/10)*10; j2<=t; j2+=10){
+      var a=j2+0.7, b2=Math.min(j2+2.2,t);
+      if(b2>a){
+        ctx.fillStyle='rgba(52,211,153,.55)';
+        ctx.fillRect(X(a),128,Math.max(2,X(b2)-X(a)),22);
+        if(X(b2)-X(a)>46){
+          ctx.fillStyle='#04180d'; ctx.font='9px Consolas,monospace';
+          ctx.textAlign='center'; ctx.textBaseline='middle';
+          ctx.fillText('Control',(X(a)+X(b2))/2,139);
+        }
+      }
+      var c=j2+2.2, d=Math.min(j2+9.6,t);
+      if(d>c){
+        ctx.fillStyle='rgba(129,140,248,.26)';
+        ctx.fillRect(X(c),128,Math.max(2,X(d)-X(c)),22);
+      }
+    }
+    /* 时间光标 */
+    ctx.strokeStyle='#fb7185'; ctx.lineWidth=1.2;
+    ctx.beginPath(); ctx.moveTo(X(t),18); ctx.lineTo(X(t),152); ctx.stroke();
+
+    ctx.textAlign='left'; ctx.textBaseline='top';
+    ctx.font='9.5px Consolas,monospace'; ctx.fillStyle='#5d7189';
+    ctx.fillText('青=标志被置起  绿=主循环取走后跑 Control_Step  靛=空闲时间跑 Shell/UI', x0, 164);
+    ctx.fillStyle='#4a5a73';
+    ctx.fillText('窗口 40ms，10 倍速播放（示意，非实测）', x0, 180);
+  }
+
+  function tick(ts){
+    if(!last) last=ts;
+    var dt=(ts-last)/1000; last=ts;
+    if(playing){ t+=dt*10; }             /* 10 倍速播放 */
+    drawTick();
+    if($('#tickNow')) $('#tickNow').textContent='t = '+t.toFixed(1)+' ms';
+    requestAnimationFrame(tick);
+  }
+  if(cv2) requestAnimationFrame(tick);
+  if($('#tickPlay')) $('#tickPlay').onclick=function(){
+    playing=!playing;
+    this.textContent = playing ? '暂停' : '继续';
+    this.className = playing ? 'btn primary' : 'btn';
+  };
+
+  /* ================= 初始化顺序列表 ================= */
+  var INIT=[
+    ['NVIC_PriorityGroupConfig(Group_1)','不设 = 保持复位默认的 Group 0（关中断嵌套）。此时 TIM4 和 USART2 谁也不能打断谁，但优先级只由"谁先挂起"决定 —— 一串蓝牙字节可能把 1ms 节拍推后，控制周期开始抖。'],
+    ['SystemCoreClockUpdate()','SystemCoreClock 变量的初值是编译期宏（96e6）。这一句让它从 RCC 寄存器反推实际值。本工程两者一致，所以删掉暂时看不出问题；一旦有人改了 PLL 却没改宏，所有按 SystemCoreClock 算的延时就会静默出错。'],
+    ['Params_Default()','g_par 在 .bss 里，上电全是 0：pwm_lim=0、slew=0。删掉它，第一次 Motor_Set() 就会用 0 限幅 → 车完全不动；更隐蔽的是 slew=0，输出永远停在 0。'],
+    ['Motor_Init()','让 STBY 先变低、PWM 清 0。挪到后面 = 从复位到那一行之前，TB6612 的 STBY 浮空。这是"上电窜车"的唯一来源。'],
+    ['Sys_Init()','启动 TIM4 1ms 节拍。<b>删掉它，Sys_DelayUs() 会死循环</b> —— 它读 TIM4->CNT，而 TIM4 没启动时 CNT 永远不动。Gray_Init 的校准超时、OLED_Init 的上电等待全都会卡在这里。'],
+    ['Led_Init()','先把 LED 拉成"灭"。删掉不影响功能，但开机到 Banner 之间你看不到任何"活着"的迹象，调试时很难判断程序跑到哪了。'],
+    ['Key_Init()','按键配成上拉输入。删掉的话 Key_Scan 读的是复位默认的浮空输入，电平随机 —— 可能一上电就自己"发车"。'],
+    ['BT_Init()','串口 + 收发环形缓冲。删掉 → Banner 一行都打印不出来（BT_Puts 写的是缓冲，缓冲和中断都不存在），而且 USART2 的 RX 中断没开，Shell 永远收不到命令。'],
+    ['Encoder_Init()','TIM2/TIM3 编码器模式。删掉 → Control_Step 读到的 CNT 永远是 0 → 速度环以为车不动 → 积分项一路顶到限幅 → 一发车就满 PWM。'],
+    ['Gray_Init()','ADC + 校准。删掉 → Gray_Update() 返回 0，运行时会被当成 ADC 故障（ERR 8）直接停车。'],
+    ['Params_Load()','用 Flash 里的值覆盖默认值。注意它<b>必须</b>在 Params_Default 之后：删掉顺序就是"先读 Flash 再被默认值覆盖"，所有调过的参数白调。'],
+    ['Imu_Init()','探测 MPU6050（0xD0/0xD2 两个地址）、配 DLPF 和量程。删掉 → Imu_Ok() 为 0，控制改用编码器算航向，直线会慢慢偏。'],
+    ['UI_Init()','OLED 上电等待 + 自动识别 SDA/SCL + 画主界面。它最慢（几十 ms），所以放在外设都好了之后；删掉 → 屏幕全黑，但车还能跑。'],
+    ['Control_Init()','四个 PID 初始化 + 状态机进 IDLE。<b>必须在第一次 Control_Step 之前</b>：删掉的话 PID 的 kp/ki/kd 全是 0，输出恒为 0（不会飞车，但控制完全无效）。'],
+    ['Shell_Init()','清输入缓冲、打印提示。删掉 → 上电瞬间收到的几个字节可能被当成半条命令。'],
+    ['Banner(loaded)','打印版本、参数来源（Flash / 默认）、IMU 和 OLED 状态。必须放在 Imu_Init 和 UI_Init <b>之后</b>，因为它要问 Imu_Ok() 和 OLED_Ok()。'],
+    ['Gray_Update()','预热一帧，让背景黑度 s_bg 有初值。删掉 → 第一次边沿检测会把"当前黑度"当成背景，起步时可能误判压线。'],
+    ['Sys_WatchdogInit()','最后开狗。<b>放在最前面是灾难</b>：后面任何一步卡住都会变成"上电反复重启"，把真正的 bug 藏起来。']
+  ];
+  var list=$('#initList');
+  if(list){
+    INIT.forEach(function(it,i){
+      var b=document.createElement('button');
+      b.className='btn';
+      b.textContent=(i+1)+'. '+it[0];
+      b.onclick=function(){
+        $$('#initList button').forEach(function(x){ x.className='btn'; });
+        b.className='btn primary';
+        $('#initOut').innerHTML='<b>'+(i+1)+'. '+Site.esc(it[0])+'</b>\n\n'+it[1];
+      };
+      list.appendChild(b);
+    });
+    $('#initOut').innerHTML = '<span class="muted">↑ 点任意一步：看它"删掉"或"挪到后面"会发生什么。顺序错了，现象往往不是不亮，而是随机死机。</span>';
+  }
+})();
+</script>
+</body>
+</html>

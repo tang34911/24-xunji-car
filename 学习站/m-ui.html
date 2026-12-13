@@ -1,0 +1,1324 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 10 · OLED 界面 / LED / 按键 · 循迹小车拆解</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="m-ui">
+<div id="sidebar"></div>
+<button id="mobileBtn">☰</button>
+<div id="toc"></div>
+
+<main id="main">
+<div class="wrap">
+
+  <div class="topbar">
+    <div class="crumb">模块 10 / 10 · <b>人机</b></div>
+    <div class="spacer"></div>
+    <span class="pill">ui.c</span><span class="pill">led.c</span><span class="pill">oled.c</span><span class="pill gray">SSD1306</span>
+  </div>
+
+  <h1>OLED 界面 / LED / 按键</h1>
+  <p class="muted">题目第 5 问只要三行字：队名、左右轮速度、调速。但把这三行字稳定地画在一块软件 I2C 驱动的屏上，还不许拖慢 10ms 的控制节拍，一共花了三个文件。</p>
+
+  <div class="card">
+    <h2 id="role" style="margin-top:0">1. 它到底要解决什么</h2>
+    <p>先把题目要求摊开：屏上要能看到<b>队名</b>（证明是你的车）、<b>左右轮速度</b>（证明闭环在工作）、<b>调速档位</b>（证明按键可用）。
+      这三件事都不参与控制，但只要做错一件，车就跑不好。</p>
+
+    <div class="table-wrap">
+    <table>
+      <tr><th>要解决</th><th>为什么难</th><th>代码里的对策</th></tr>
+      <tr><td>画 128×64 的图</td><td>软件 I2C 一位一位敲，整屏 1024 字节要 <b>8~24ms</b>，而控制周期只有 10ms</td>
+        <td>先画进 1KB 显存，<code>OLED_Task()</code> <b>每次只推 1 页</b></td></tr>
+      <tr><td>显示中文</td><td>源文件里写汉字会被 GBK/UTF-8 编码搞成乱码，取模也麻烦</td>
+        <td>字库按数组存，字符串里用 <code>\x01</code> 这种单字节编码</td></tr>
+      <tr><td>没有蜂鸣器</td><td>过点、终点、故障都只能"看"，驾驶员盯着赛道没空看屏</td>
+        <td>一颗 LED 七种灯效 + OLED 整屏反色 <code>0xA7</code> 闪一下</td></tr>
+      <tr><td>按键抖动</td><td>机械触点按一下会弹 5~20ms，一次按下被当成好几次</td>
+        <td>10ms 扫一次 + 累计 20ms 才认，800ms 长按只发一次</td></tr>
+    </table>
+    </div>
+
+    <div class="tip">
+      <b>这一层的设计原则：慢的东西要能"切碎"</b>
+      刷屏慢、Flash 慢、蓝牙慢 —— 它们都不许一次性做完。把一件 8ms 的活切成 8 份，每份 1ms，
+      塞到主循环的空隙里，控制环就感觉不到它们的存在。这一页讲的几乎全是这一招。
+    </div>
+  </div>
+
+  <h2 id="how">2. 原理</h2>
+
+  <h3 id="sec1">2.1 SSD1306 的显存不是"像素数组"</h3>
+  <p>你熟悉的位图是"一行一行存"（RGB 那样）。SSD1306 是<b>页寻址</b>：把 64 行切成 8 页，每页 8 行，
+    每列的 8 个像素塞进<b>同一个字节</b>，bit0 在最上面。所以显存是 <code>8 页 × 128 列 = 1024 字节</code>。</p>
+
+  <div class="out" style="margin:12px 0">
+一页 (page) = 8 行 × 128 列 = 1024 个像素 = 128 字节
+
+page 0 ┌────────────────────────────┐  y = 0..7
+       │ byte[x] bit0 = 最上面一行   │
+page 1 ├────────────────────────────┤  y = 8..15
+       │ ...                        │
+page 7 └────────────────────────────┘  y = 56..63
+</div>
+
+  <p>为什么要这样切？因为屏的驱动是<b>按列扫</b>的：一次送一个字节，正好点亮某一列的 8 行。
+    所以"页"是硬件的最小单位，你只能整页整页地写 —— 这也正是后面"不能直接画像素到屏上"的根本原因。</p>
+
+  <h3 id="sec2">2.2 像素坐标怎么落到字节上</h3>
+  <p>给定 <code>(x, y)</code>：页号 = <code>y &gt;&gt; 3</code>（除以 8），页内第几位 = <code>y &amp; 7</code>（对 8 取余）。</p>
+  <div class="out" style="margin:12px 0">
+s_fb[y >> 3][x] |= (1 << (y & 7))    点亮
+s_fb[y >> 3][x] &= ~(1 << (y & 7))   熄灭
+
+例: y = 13  ->  页 1 (13>>3=1), 位 5 (13&7=5)  ->  s_fb[1][x] |= 0x20
+</div>
+  <p>这个公式没有任何分支和除法，两条指令就够，所以哪怕一个圆要画几百个点也不心疼。</p>
+
+  <h3 id="sec3">2.3 为什么要有帧缓冲 + 脏页位图</h3>
+  <p>最直觉的写法是"<code>OLED_Pixel()</code> 里直接发 I2C"。算一下就知道不行：</p>
+  <div class="table-wrap">
+  <table>
+    <tr><th>做法</th><th>一次操作要多久</th><th>后果</th></tr>
+    <tr><td>每个像素一次 I2C 传输</td><td>起始 + 地址 + 控制字 + 数据 + 停止 ≈ 40 个 SCL ≈ 40µs</td>
+      <td>画一个 30×30 的轮胎（约 300 个点）= 12ms，一屏文字直接上百毫秒</td></tr>
+    <tr><td>每次整屏重发</td><td>1024 字节 ≈ 8~24ms</td><td>每 100ms 卡一次，控制环丢 1~2 拍</td></tr>
+    <tr><td><b>帧缓冲 + 脏页位图</b></td><td>画的时候只改内存（纳秒级），发的时候一次一整页（约 1~3ms）</td>
+      <td>画和发彻底解耦，主循环每次只掏 3ms</td></tr>
+  </table>
+  </div>
+  <p><code>s_dirty</code> 是一个 8 位的位图：第 i 位为 1 表示第 i 页的内容变了、需要重发。
+    <code>OLED_Flush()</code> 只是把它置成 <code>0xFF</code>（整屏待发），真正发是 <code>OLED_Task()</code> 干的 ——
+    <b>这两个函数加起来不到 15 行，却决定了整个界面会不会拖慢车。</b></p>
+
+  <h3 id="sec4">2.4 汉字：不做 UTF-8 解析，直接用单字节编码</h3>
+  <p>源文件里写"嘻哈队"，编译器按 UTF-8 存就是 9 个字节；换台电脑用 GBK 打开就变乱码。
+    本项目的做法很干脆：<b>源文件里一个汉字都不写</b>，全部用宏：</p>
+  <div class="code" data-src="s-cnfont" data-title="oledfont_cn.h · 汉字编码宏与字库头  第 21–48 行"></div>
+  <p>于是字符串里出现的是 <code>\x01\x02\x03</code> —— 3 个字节、3 个汉字。
+    <code>OLED_Str()</code> 拿到一个字节 <code>c</code>，只判断"<code>1 &lt;= c &lt;= CN_COUNT</code>"：
+    是就当汉字查 <code>CN_FONT[c-1]</code>（32 字节 = 16 列 × 上下两页），否则当 ASCII 查 <code>F8X16[(c-0x20)*16]</code>。</p>
+
+  <div class="note">
+    <b>为什么一个汉字是 32 字节</b>
+    16×16 的点阵 = 256 个点 = 32 字节（每位一个点）。因为屏是页寻址，
+    这 32 字节要按"上半页 16 列 + 下半页 16 列"排，才能连续写进 <code>s_fb[page]</code> 和 <code>s_fb[page+1]</code> 的同一段 x 上。
+  </div>
+
+  <h3 id="sec5">2.5 LED：一个"事件 + 时间"状态机</h3>
+  <p>没有蜂鸣器，提示就全靠一颗 PB0 上的 LED。它不需要"闪几下"这种复杂逻辑，
+    只需要回答一个问题：<b>从事件发生到现在过了 t 毫秒，这一刻灯该亮还是该灭？</b></p>
+  <div class="out" style="margin:12px 0">
+on = f(事件, t)        每个 case 就一行算术, 没有 while, 没有延时
+
+心跳  t % 2000 < 60
+过点  t < 400                       (到 400ms 自动回落 IDLE)
+发车  t < 120 || (240 <= t < 360)   (480ms 后回落 IDLE)
+终点  t < 2000                      (不回落)
+故障  (t / 80) & 1                  80ms 亮 80ms 灭
+倒计时 (t / 150) & 1
+校准  (t / 50) & 1
+</div>
+  <p>这种"纯函数式"的灯效有两个好处：<b>不会阻塞</b>（不像 <code>delay_ms(400)</code> 那样把主循环按住），
+    而且任意时刻都能重新算，掉帧也不会错乱。</p>
+
+  <h3 id="sec6">2.6 按键：累计 20ms 算按下，800ms 算长按</h3>
+  <p>按键一端接 GND，另一端接 GPIO，GPIO 配<b>内部上拉</b>。所以：<b>读到 0 = 按下</b>，读到 1 = 松开。</p>
+  <div class="out" style="margin:12px 0">
+每 10ms 扫一次 (CONTROL_MS):
+  读到 0 -> hold += 10
+           hold >= 800 且还没发过长按 -> 发 KEY_LONG, 打上 s_long_sent
+  读到 1 -> hold >= 20 且没发过长按 -> 发 KEY_SHORT
+           hold = 0, s_long_sent = 0
+</div>
+  <p>注意两个细节：<b>一是"累计"而不是"连续两次"</b> —— 中间抖断一次 hold 就清零，等于滤掉了短于 10ms 的毛刺；
+    <b>二是 <code>s_long_sent</code> 这把锁</b> —— 按住 2 秒只会发一次长按，松开时也不会补发一个短按。</p>
+
+  <h2 id="pins">3. 引脚与连接</h2>
+  <div class="table-wrap">
+  <table>
+    <tr><th>信号</th><th>引脚</th><th>配置</th><th>说明</th></tr>
+    <tr><td>OLED SCL</td><td>PB11</td><td>推挽输出（软件 I2C）</td><td>代码里叫 <code>PIN_OLED_A</code></td></tr>
+    <tr><td>OLED SDA</td><td>PB10</td><td><b>开漏输出</b></td><td>代码里叫 <code>PIN_OLED_B</code>；开漏才能读应答</td></tr>
+    <tr><td>OLED VCC/GND</td><td>3V3 / GND</td><td>—</td><td>模块自带 4.7k 上拉和电荷泵电容</td></tr>
+    <tr><td>LED1</td><td>PB0</td><td>推挽输出，<b>高电平亮</b></td><td>PB0 → 1k 电阻 → LED → GND</td></tr>
+    <tr><td>KEY1</td><td>PB8</td><td>上拉输入</td><td>选模式 1→2→3→4</td></tr>
+    <tr><td>KEY2</td><td>PB9</td><td>上拉输入</td><td>发车 / 停车（任何状态都能停）</td></tr>
+    <tr><td>KEY3</td><td>PB12</td><td>上拉输入</td><td>速度档 60→80→100→120→140→60</td></tr>
+    <tr><td>KEY4</td><td>PA15</td><td>上拉输入，<b>只能做输入</b></td><td>短按切屏 / 长按 0.8s 灰度校准</td></tr>
+  </table>
+  </div>
+
+  <div class="warn">
+    <b>PA15 这条线差点烧板子</b>
+    KEY4 另一端直接接 GND。如果按旧代码把 PA15 配成"推挽输出 + 高电平"（当初是想拿它点 LED），
+    按下按键就是<b>输出高电平直接对地短路</b>，几十毫安从 IO 灌进 GND。现在的代码只把它配成 <code>GPIO_Mode_IPU</code>。
+  </div>
+
+  <div class="note">
+    <b>屏插反了也能亮：上电自动试四种组合</b>
+    <code>Detect()</code> 依次试"默认接法 / SCL-SDA 互换" × "地址 0x78 / 0x7A" 四种组合，哪个有应答就用哪个。
+    这是为焊接时把两根线接反准备的 —— 现场没时间拆屏。
+  </div>
+
+  <h2 id="manual">4. 手册依据</h2>
+  <p>这一层要同时翻两份手册：<b>SSD1306 的数据手册</b>（屏怎么说话）和 <b>CH32V20x 参考手册</b>（IO 怎么配）。</p>
+  <div class="table-wrap">
+  <table>
+    <tr><th>手册</th><th>章节 / 命令</th><th>本模块用到的部分</th></tr>
+    <tr><td>SSD1306</td><td>命令表 <code>0xAE / 0xAF</code></td><td>关显示 / 开显示</td></tr>
+    <tr><td>SSD1306</td><td><code>0xD5</code> 时钟分频、<code>0xA8</code> 复用率</td><td><code>0x80</code>、<code>0x3F</code>（64 行）</td></tr>
+    <tr><td>SSD1306</td><td><code>0x20</code> 寻址模式</td><td><code>0x02</code> = 页寻址（对应 2.1 节）</td></tr>
+    <tr><td>SSD1306</td><td><code>0x8D</code> 电荷泵</td><td><code>0x14</code> 打开，否则屏不亮</td></tr>
+    <tr><td>SSD1306</td><td><code>0xA6 / 0xA7</code></td><td>正常 / 整屏反色 —— 没有蜂鸣器时的"闪光提示"</td></tr>
+    <tr><td>SSD1306</td><td><code>0xB0+page</code>、<code>0x00/0x10</code> 列地址</td><td>发送一页前先定位到该页第 0 列</td></tr>
+    <tr><td>CH32V20x</td><td>GPIO → <code>BSHR / BCR / INDR</code></td><td>置高 / 拉低 / 读输入，三个寄存器搞定软件 I2C 和按键</td></tr>
+    <tr><td>CH32V20x</td><td>GPIO → 开漏输出 <code>Out_OD</code></td><td>SDA 必须开漏，否则从机拉不低、读不到 ACK</td></tr>
+    <tr><td>CH32V20x</td><td>TIM4 1ms 节拍</td><td><code>Sys_Millis()</code> 给所有灯效/消抖提供时基</td></tr>
+  </table>
+  </div>
+  <p class="small muted">屏是 3.3V 器件，<b>不要接 5V</b>；模块上的 4.7k 上拉已经焊好了，代码里不需要再开内部上拉。</p>
+
+  <h2 id="calc">5. 关键计算</h2>
+
+  <h3 id="sec7">5.1 整屏到底要发多久</h3>
+  <div class="out" style="margin:12px 0">
+一页 = 128 字节数据 + 3 字节定位命令 ≈ 131 字节
+每字节 = 8 位 + 1 个 ACK = 9 个 SCL 周期
+一页 ≈ 1179 个 SCL
+
+软件 I2C 一个 SCL 周期 = 两次 Dly(6) + 两次 GPIO 写
+  Dly(6) 是 volatile 循环, 约 25 个周期 @96MHz ≈ 0.26µs
+  一个周期 ≈ 0.7~0.9µs
+
+一页 ≈ 1179 × 0.8µs ≈ 0.94ms, 加上函数调用和 GPIO 开销, 实测约 1.5~3ms
+整屏 8 页 ≈ 8~24ms
+</div>
+  <p>对比一下控制周期：<b>10ms</b>。所以"一次推整屏"最坏会占掉两拍多，而"一次推一页"最多占 3ms —— 一拍的余量都还有。</p>
+
+  <h3 id="sec8">5.2 为什么 UI 100ms 一次、OLED 每次一页，刚好够用</h3>
+  <div class="table-wrap">
+  <table>
+    <tr><th>参数</th><th>值</th><th>怎么来的</th></tr>
+    <tr><td>重绘周期</td><td>100ms</td><td><code>UI_PERIOD_MS</code>，10Hz 刷新人眼已经觉得"实时"</td></tr>
+    <tr><td>每次重绘要推的页数</td><td>8</td><td><code>OLED_Flush()</code> 把 <code>s_dirty</code> 置 0xFF</td></tr>
+    <tr><td>每次 <code>OLED_Task()</code> 推几页</td><td>1</td><td>推完一页就 <code>return</code></td></tr>
+    <tr><td>推完 8 页要几次主循环</td><td>8 次</td><td>主循环空闲时跑得比 1ms 还快，8 页在 8~24ms 内推完</td></tr>
+    <tr><td>剩下的时间</td><td>约 76ms</td><td>这段时间完全不碰 I2C，全给控制环和蓝牙</td></tr>
+  </table>
+  </div>
+  <p>如果反过来（100ms 一次推完整屏），每 100ms 就有一次 <b>8~24ms 的卡顿</b>，
+    控制环会被拉长 1~2 拍。速度环的积分项是按拍累加的，周期一抖，输出就抖。</p>
+
+  <h3 id="sec9">5.3 显存和字库占多少 RAM / Flash</h3>
+  <div class="out" style="margin:12px 0">
+显存      s_fb[8][128]           = 1024 字节 RAM   (20KB 的 5%)
+ASCII 字库 F8X16[95][16]          = 1520 字节 Flash
+汉字字库  CN_FONT[21][32]         =  672 字节 Flash
+合计字库                          = 2192 字节 Flash (64KB 的 3.3%)
+</div>
+  <p>字库是这一层最大的固定开销。如果只要 8 个汉字（"嘻哈队左右轮轮胎直径"），就只占 256 字节 ——
+    这也是为什么字库要<b>按需取模</b>，而不是把整个 GB2312 塞进来（那要几百 KB，根本放不下）。</p>
+
+  <h3 id="sec10">5.4 灯效的时间参数</h3>
+  <div class="table-wrap">
+  <table>
+    <tr><th>事件</th><th>宏</th><th>亮/灭规律</th><th>周期</th><th>什么时候停</th></tr>
+    <tr><td>心跳</td><td><code>LED_EV_IDLE</code></td><td>亮 60ms</td><td>2000ms</td><td>一直闪，表示"我还活着"</td></tr>
+    <tr><td>过点</td><td><code>LED_EV_POINT</code></td><td>常亮 400ms</td><td>—</td><td>400ms 后自动回 IDLE</td></tr>
+    <tr><td>发车</td><td><code>LED_EV_START</code></td><td>亮 120 / 灭 120 / 亮 120</td><td>480ms</td><td>480ms 后自动回 IDLE</td></tr>
+    <tr><td>终点</td><td><code>LED_EV_STOP</code></td><td>常亮 2000ms</td><td>—</td><td><b>不回落</b>，之后灯灭</td></tr>
+    <tr><td>故障</td><td><code>LED_EV_FAULT</code></td><td>亮 80 / 灭 80</td><td>160ms</td><td>直到下一次事件</td></tr>
+    <tr><td>倒计时</td><td><code>LED_EV_ARM</code></td><td>亮 150 / 灭 150</td><td>300ms</td><td>发车后由别的灯效接管</td></tr>
+    <tr><td>校准</td><td><code>LED_EV_CAL</code></td><td>亮 50 / 灭 50</td><td>100ms</td><td>校准结束</td></tr>
+  </table>
+  </div>
+  <p>周期是有含义的：<b>越急促 = 越需要你马上处理</b>。故障 80ms（一秒钟闪 6 次）你隔着三米都能看见；
+    心跳 2 秒一下，只是告诉你"程序在跑"。</p>
+
+  <h2 id="code">6. 代码逐段拆</h2>
+
+  <h3 id="sec11">6.1 上电初始化：一条命令表把屏叫醒</h3>
+  <div class="code" data-src="s-init" data-title="oled.c · OLED_Init()  第 69–98 行"></div>
+  <p>这段 <code>init[]</code> 是照着 SSD1306 手册的命令表抄的，顺序不能乱：先关显示 → 配时钟/复用率/偏移 →
+    开电荷泵 → 设页寻址 → 设扫描方向 → 设对比度 → <b>最后</b> <code>0xAF</code> 开显示。</p>
+  <p>两个容易忽略的点：</p>
+  <ul>
+    <li><b><code>0x8D, 0x14</code> 电荷泵</b>。模块上只有 3.3V，屏内部要靠电荷泵升到 7V 左右才能点亮 OLED。
+      少了这一对命令，现象是"初始化全对，但屏全黑"。</li>
+    <li><b>上电先等 200000 个 nop</b>。屏的电源建立比 MCU 慢，太早发命令会被忽略。</li>
+  </ul>
+
+  <h3 id="sec12">6.2 显存、命令、发送一页</h3>
+  <div class="code" data-src="s-page" data-title="oled.c · 显存 / Cmd() / SendPage()  第 12–44 行"></div>
+  <p><code>Cmd()</code> 和 <code>SendPage()</code> 的唯一区别是控制字：<code>0x00</code> 表示"后面是命令"，
+    <code>0x40</code> 表示"后面是显存数据"。SSD1306 靠这个字节区分两种 I2C 写。</p>
+  <p><code>SendPage()</code> 每次先发三条定位命令（<code>0xB0+p</code> 选页，<code>0x00|低半</code>、<code>0x10|高半</code> 选列），
+    然后一口气把 128 字节推出去。列地址是自动递增的，所以不用每列都发地址。</p>
+
+  <h3 id="sec13">6.3 一个像素 = 一次位运算</h3>
+  <div class="code" data-src="s-pixel" data-title="oled.c · OLED_Pixel()  第 109–114 行"></div>
+  <p>就这 5 行，是整页图形的基础。两种写法各管一半：<code>|=</code> 点亮、<code>&amp;=~</code> 熄灭。
+    注意<b>不是赋值</b> —— 同一字节里还有另外 7 个像素，赋值会把它们抹掉。</p>
+  <p>边界检查 <code>x&lt;0||x&gt;127||y&lt;0||y&gt;63</code> 放在最前面：画圆、画线、画箭头的时候，
+    坐标算出负数或 128 是很常见的（比如箭头画到轮胎外面），没有这个检查就是数组越界写，直接把旁边的变量踩掉。</p>
+
+  <h3 id="sec14">6.4 直线和圆：Bresenham 算法</h3>
+  <div class="code" data-src="s-line" data-title="oled.c · OLED_Line() / OLED_Circle()  第 116–145 行"></div>
+  <p>不用浮点、不用三角函数，只靠整数加法和误差项 <code>err</code> 决定下一个点往哪走 —— 这就是 Bresenham。
+    在没有 FPU 的 RISC-V 上，这比 <code>y = kx + b</code> 快一个数量级，而且不会因为舍入出现断点。</p>
+  <p><code>OLED_Circle()</code> 利用八对称性：算出 1/8 圆弧上的点，一次画 8 个（<code>±x, ±y</code> 互换）。
+    所以画一个半径 15 的圆，循环只跑十几次。</p>
+
+  <h3 id="sec15">6.5 汉字和 ASCII 混排</h3>
+  <div class="code" data-src="s-str" data-title="oled.c · OLED_Str()  第 162–196 行"></div>
+  <div class="table-wrap">
+  <table>
+    <tr><th>取到的字节</th><th>当成什么</th><th>宽度</th><th>占几页</th><th>怎么取模</th></tr>
+    <tr><td><code>0x01 ~ 0x15</code></td><td>汉字 16×16</td><td>16 px</td><td>2 页</td><td><code>CN_FONT[c-1]</code>，前 16 字节上半页、后 16 字节下半页</td></tr>
+    <tr><td><code>0x20 ~ 0x7E</code></td><td>ASCII 8×16</td><td>8 px</td><td>2 页</td><td><code>F8X16[(c-0x20)*16]</code></td></tr>
+    <tr><td>其它</td><td><code>'?'</code></td><td>8 px</td><td>2 页</td><td>防越界</td></tr>
+  </table>
+  </div>
+  <p>两个 <code>if (x &gt; 112/120) break;</code> 是边界保护：<b>宁可少画一个字，也不能写到数组外面去</b>。
+    汉字判断放在 ASCII 之前，因为 <code>0x01</code> 也小于 <code>0x20</code>，顺序反了汉字就全变成 <code>?</code>。</p>
+
+  <h3 id="sec16">6.6 每推一页就返回</h3>
+  <div class="code" data-src="s-task" data-title="oled.c · OLED_Invert() / OLED_Flush() / OLED_Task()  第 221–242 行"></div>
+  <p><code>OLED_Task()</code> 里的 <code>return</code> 是整个设计的核心：<b>发完一页立刻退出</b>，
+    把剩下的 7 页留给主循环的下一次调用。这样单次调用的最坏耗时被钉死在"一页"（1~3ms），
+    而不是"整屏"（8~24ms）。</p>
+  <p><code>OLED_Flush()</code> 只是一句 <code>s_dirty = 0xFF</code> —— 它<b>不发送任何东西</b>，
+    只声明"这 8 页都脏了"。画图的函数也是同理，只改内存。</p>
+
+  <h3 id="sec17">6.7 主屏：三行布局</h3>
+  <div class="code" data-src="s-main" data-title="ui.c · DrawMain()  第 99–139 行"></div>
+  <div class="table-wrap">
+  <table>
+    <tr><th>区域</th><th>内容</th><th>坐标（x, page）</th><th>宽度占用</th></tr>
+    <tr><td>第 1 行</td><td>队名 + 模式 + 状态/用时</td><td>队名 (0, 0)；状态 (56, 0)</td><td>3 汉字 = 48px，留 8px 空隙</td></tr>
+    <tr><td>第 2 行</td><td>左轮速度 / 右轮速度</td><td>"左" (0,2)、值 (16,2)、"右" (64,2)、值 (80,2)</td><td>值固定 4 字符（含符号）</td></tr>
+    <tr><td>第 3–4 行</td><td>轮胎图 + 直径 + 速度档</td><td>图 (0,32)；文字 (36,4)、(36,6)、(84,6)</td><td>轮胎 30×30，右侧两行文字</td></tr>
+  </table>
+  </div>
+  <p>为什么第 2 行是 <code>page 2</code> 而不是 <code>y=16</code>？因为文字永远是页对齐的：
+    <code>OLED_Str(x, page, s)</code> 一次写两页（page 和 page+1）。第 1 行占 page 0~1，所以第 2 行只能从 page 2 开始。</p>
+  <p><code>PutInt(buf, v, 4, 1)</code> 里的 <code>4</code> 是<b>定宽</b>：不管速度是 412 还是 −38，都占 4 个字符。
+    这样数字变化时后面的内容不会左右跳（屏上没有"重排"这回事，跳来跳去很难看）。</p>
+
+  <h3 id="sec18">6.8 轮胎图：12 根胎纹 + 5 根辐条 + 直径箭头</h3>
+  <div class="code" data-src="s-tire" data-title="ui.c · DrawTire()  第 64–94 行"></div>
+  <div class="table-wrap">
+  <table>
+    <tr><th>元素</th><th>数量</th><th>角度步长</th><th>半径范围</th><th>为什么</th></tr>
+    <tr><td>外胎</td><td>2 个圆</td><td>—</td><td>r=15、r=14</td><td>双圈看起来像有厚度的胎壁</td></tr>
+    <tr><td>胎纹</td><td>12 根</td><td><code>0.5235988</code> rad = 30° = 2π/12</td><td>11.5 → 13.5</td><td>夹在两个圆之间，正好一格格</td></tr>
+    <tr><td>轮辋</td><td>1 个圆</td><td>—</td><td>r=8</td><td>把胎和辐条分开</td></tr>
+    <tr><td>辐条</td><td>5 根</td><td><code>1.2566371</code> rad = 72° = 2π/5</td><td>2.5 → 7.5</td><td>从轴心到轮辋，起点 −90°（正上方）</td></tr>
+    <tr><td>轴心</td><td>1 个 3×3 方块</td><td>—</td><td>—</td><td>5 根辐条要有个汇聚点</td></tr>
+    <tr><td>直径箭头</td><td>1 条线 + 4 条斜线</td><td>—</td><td>−14 → +14</td><td>标"轮径 65mm"的示意</td></tr>
+  </table>
+  </div>
+  <p>计算上就一句话：<code>x = cx + r·cos(a)</code>，<code>y = cy + r·sin(a)</code>。
+    这里用的是 <code>track.c</code> 里的 <code>F_Cos/F_Sin</code>（自带实现，不链 libm），
+    角度从 0 递增就够了，不需要缓存三角函数表。</p>
+  <div class="note">
+    <b>那句"先擦出一条白缝"在干什么</b>
+    <code>OLED_FillRect(cx-15, cy-1, 31, 3, 0)</code> 把直径方向的 31×3 个像素清掉，
+    再画水平线和箭头。<b>先擦后画</b>，标注线才能压过胎纹和辐条，
+    而且两端只画到 ±14，正好不碰到外圈的两个圆 —— 看起来就像工程图上的直径标注。
+  </div>
+
+  <h3 id="sec19">6.9 调试屏</h3>
+  <div class="code" data-src="s-debug" data-title="ui.c · DrawDebug()  第 144–185 行"></div>
+  <p>这一屏是给调车用的，不上场比赛：</p>
+  <ul>
+    <li><b>顶部一行</b>：模式、第几圈/总圈数、下一个要去的点、航向来源（<code>G</code> = 陀螺，<code>E</code> = 编码器）。</li>
+    <li><b>8 根灰度柱</b>：每根柱子宽度 14px，高度 = 黑度 × 15。一眼就能看出"哪一路压线、压得多深"，
+      比看 8 个数字快得多。</li>
+    <li><b>第 4 行</b>：航向角（度）+ 线位置（mm）。</li>
+    <li><b>第 6 行</b>：左右 PWM + 故障名（<code>Control_FaultName()</code>）。</li>
+  </ul>
+
+  <h3 id="sec20">6.10 对照一下：屏幕模拟器</h3>
+  <p>下面这个 canvas 按 <code>DrawMain()</code> / <code>DrawDebug()</code> 的坐标把两屏复刻了一遍
+    （文字用 <code>fillText</code> 近似，不必像素级）。切页看布局，勾上"页边界"能看清 8 行一页是怎么切的。</p>
+
+  <div class="card flat">
+    <div class="btnrow">
+      <button class="btn primary" id="pgMain">主屏 DrawMain()</button>
+      <button class="btn" id="pgDbg">调试屏 DrawDebug()</button>
+      <button class="btn" id="btnInv">反色 0xA7</button>
+      <button class="btn" id="btnGrid">显示页边界</button>
+    </div>
+    <div class="fig">
+      <canvas id="oledCv" width="640" height="320" style="max-width:640px;margin:0 auto"></canvas>
+      <div class="cap">128 × 64 · 每个像素放大 5 倍 · 虚线 = 8 行一页</div>
+    </div>
+    <div class="out" id="oledOut"></div>
+  </div>
+
+  <div class="table-wrap">
+  <table>
+    <tr><th>屏幕区域</th><th>画它的函数</th><th>位置</th></tr>
+    <tr><td>第 1 行：队名 / 模式 / 状态或用时</td><td><code>DrawMain()</code></td><td>ui.c 第 105–119 行</td></tr>
+    <tr><td>第 2 行：左轮、右轮速度</td><td><code>DrawMain()</code></td><td>ui.c 第 122–127 行</td></tr>
+    <tr><td>轮胎图（两个圆 + 12 胎纹 + 5 辐条）</td><td><code>DrawTire()</code></td><td>ui.c 第 64–94 行</td></tr>
+    <tr><td>轮胎直径 / 速度档</td><td><code>DrawMain()</code></td><td>ui.c 第 130–138 行</td></tr>
+    <tr><td>调试屏第 1 行：模式/圈/下一个点/航向源</td><td><code>DrawDebug()</code></td><td>ui.c 第 152–161 行</td></tr>
+    <tr><td>8 根灰度柱</td><td><code>DrawDebug()</code></td><td>ui.c 第 164–169 行</td></tr>
+    <tr><td>航向角 / 线位置</td><td><code>DrawDebug()</code></td><td>ui.c 第 172–176 行</td></tr>
+    <tr><td>PWM / 故障名</td><td><code>DrawDebug()</code></td><td>ui.c 第 179–184 行</td></tr>
+    <tr><td>底层像素</td><td><code>OLED_Pixel()</code></td><td>oled.c 第 109–114 行</td></tr>
+    <tr><td>真正推到屏上</td><td><code>OLED_Task()</code> → <code>SendPage()</code></td><td>oled.c 第 229–242 行 / 30–44 行</td></tr>
+  </table>
+  </div>
+
+  <h3 id="sec21">6.11 UI 调度：100ms 重绘 + 反色提示</h3>
+  <div class="code" data-src="s-uitask" data-title="ui.c · UI_Prompt() / UI_Task()  第 204–228 行"></div>
+  <p><code>UI_Task()</code> 每次被调用都做三件事：</p>
+  <div class="steps">
+    <li><b>处理反色到期</b>。<code>(int32_t)(now - s_inv_until) &gt;= 0</code> 用<b>有符号</b>比较，
+      这样 <code>Sys_Millis()</code> 回绕（49 天）也不会出错。</li>
+    <li><b>每 100ms 重画一次</b>：清显存 → 画当前页 → <code>OLED_Flush()</code> 标脏。</li>
+    <li><b>调用 <code>OLED_Task()</code></b>：只推一页。</li>
+  </div>
+  <p>反色提示 <code>UI_Prompt(ms)</code> 是"没有蜂鸣器"的补偿：
+    过点反色 400ms、到终点 1500ms、故障 1000ms、发车 300ms。
+    驾驶员不用读字，余光看到整屏一闪就知道"到点了"。</p>
+
+  <h3 id="sec22">6.12 LED 灯效状态机</h3>
+  <div class="code" data-src="s-led" data-title="led.c · Led_Event() / Led_Task()  第 28–56 行"></div>
+  <p>整个灯效只有两个状态变量：<code>s_ev</code>（当前事件）和 <code>s_t0</code>（事件发生时刻）。
+    <code>Led_Event()</code> 干的事就是"换事件 + 记时间"，一行逻辑都没有。</p>
+  <p>注意 <code>LED_EV_STOP</code> 那个分支<b>没有回落 IDLE</b>：亮 2 秒后 <code>on = 0</code> 就一直是灭的。
+    这是故意的 —— 冲过终点线以后灯不该继续闪，而 <code>LED_EV_IDLE</code> 的心跳会让人以为"还在跑"。</p>
+  <p>故障/倒计时/校准三种也没有回落：它们是"持续状态"，靠下一条命令或状态切换去覆盖。
+    只有"一次性事件"（过点、发车）才需要 <code>s_ev = LED_EV_IDLE</code> 自动收尾。</p>
+
+  <h3 id="sec23">6.13 对照一下：灯效时间轴</h3>
+  <p>点一个事件，看它 2 秒内的亮灭 —— 这就是上面那个 <code>switch</code> 的输出，没有别的隐藏逻辑。</p>
+  <div class="card flat">
+    <div class="btnrow">
+      <button class="btn primary" data-ev="IDLE">心跳 IDLE</button>
+      <button class="btn" data-ev="POINT">过点 POINT</button>
+      <button class="btn" data-ev="START">发车 START</button>
+      <button class="btn" data-ev="STOP">终点 STOP</button>
+      <button class="btn" data-ev="FAULT">故障 FAULT</button>
+      <button class="btn" data-ev="ARM">倒计时 ARM</button>
+      <button class="btn" data-ev="CAL">校准 CAL</button>
+    </div>
+    <div class="fig">
+      <canvas id="ledCv" width="640" height="140" style="max-width:640px;margin:0 auto"></canvas>
+      <div class="cap">横轴 = 事件发生后 0~2000ms，实心 = 灯亮</div>
+    </div>
+    <div class="out" id="ledOut"></div>
+  </div>
+
+  <h3 id="sec24">6.14 按键：消抖和长按</h3>
+  <div class="code" data-src="s-key" data-title="led.c · Key_Init() / Key_Scan() / Key_Get()  第 70–115 行"></div>
+  <p><code>s_hold[i] += CONTROL_MS</code> 这一句默认了"<code>Key_Scan()</code> 每 10ms 被调一次"，
+    所以它数出来的就是毫秒。这个假设写在注释里（"每 10ms 调一次"），也写在 <code>main.c</code> 的调用点上。</p>
+  <p><code>Key_Get()</code> 是"<b>取走</b>"语义：读一次就把事件清零，所以同一个短按只会被处理一次。
+    如果它只返回不清零，主循环一转就是几十次 <code>Control_SpeedStep()</code>，速度档瞬间飞掉。</p>
+
+  <h3 id="sec25">6.15 主循环里它站在哪</h3>
+  <div class="code" data-src="s-loop" data-title="main.c · 主循环  第 107–122 行"></div>
+  <p>这是全项目最关键的一个 <code>if/else</code>：</p>
+  <div class="table-wrap">
+  <table>
+    <tr><th>分支</th><th>什么时候进</th><th>干什么</th><th>时间预算</th></tr>
+    <tr><td><code>if (Sys_TakeCtrlFlag())</code></td><td>TIM4 置的 10ms 标志</td>
+      <td>按键扫描 + 处理 + <code>Control_Step()</code></td><td>必须 &lt; 10ms</td></tr>
+    <tr><td><code>else</code></td><td>其余所有时间</td><td>蓝牙命令 + OLED 推一页</td><td>每次 &lt; 3ms</td></tr>
+  </table>
+  </div>
+  <p>按键扫描放在 10ms 分支里，是因为消抖需要固定节拍；OLED 放在空闲分支，是因为它慢但不怕慢。
+    <b>把"必须准时"和"可以等"分开，是裸机程序里最重要的一条纪律。</b></p>
+
+  <h2 id="diy">7. 你自己怎么写这一层</h2>
+  <p>和上一页一样，别一次写完。屏是最容易"写了一大堆但什么都看不见"的模块，所以顺序要安排成
+    "每一步都能用眼睛验收"。</p>
+  <div class="steps">
+    <li><b>先把屏点亮</b><br>
+      只写 <code>OLED_Init()</code> 的命令表 + 一个"整屏填 0xFF"的测试。
+      屏上出现雪花或全亮，就说明 I2C 通了、地址对了、电荷泵开了。这一步不通过，后面全是白干。
+    </li>
+    <li><b>写一个 OLED_Pixel</b><br>
+      五行代码，然后在 <code>(0,0)、(127,0)、(0,63)、(127,63)</code> 各点一个点，看是不是四个角。
+      角对了说明坐标方向对；点跑到别处去，就去改 <code>0xA1 / 0xC8</code> 这两条扫描方向命令。
+    </li>
+    <li><b>画线和圆</b><br>
+      Bresenham 抄一遍，画个方框和一个圆。这一步纯属"手感"，画歪了立刻看得出来。
+    </li>
+    <li><b>加 ASCII 字库</b><br>
+      先只放 0x20~0x7E 的 95 个字形，写 <code>OLED_Str(x, page, "HELLO")</code>。
+      字歪了、上下反了，都是点阵排列的问题，看 <code>oledfont.h</code> 头部的格式说明。
+    </li>
+    <li><b>加中文</b><br>
+      用取模工具生成 32 字节/字，塞进 <code>CN_FONT</code>，写 <code>CN_XI CN_HA CN_DUI</code>。
+      <b>不要在源文件里直接写汉字</b>，一定用宏。
+    </li>
+    <li><b>加帧缓冲和脏页</b><br>
+      把所有绘图函数改成只写 <code>s_fb</code>，再加 <code>Flush/Task</code>。
+      验证：用示波器/逻辑分析仪量 SCL，应该看到"一阵 128 字节的突发，然后安静"。
+    </li>
+    <li><b>加按键消抖</b><br>
+      先只做一个键、只发短按。用 <code>STAT</code> 或 LED 闪一下确认一次按下只触发一次。
+      再加 800ms 长按，注意 <code>s_long_sent</code> 锁。
+    </li>
+    <li><b>最后做灯效</b><br>
+      七种模式其实都是"t 的四则运算"。先做心跳，再做故障（最容易看出来），最后补过点/发车/终点。
+    </li>
+  </div>
+
+  <h2 id="ex">8. 练习</h2>
+  <p>三个空：像素写入、单页推送、按键消抖。都是这一层最容易写错的地方。</p>
+  <div class="code" data-src="s-ex" data-title="练习 · ui_ex.c"></div>
+  <details>
+    <summary>展开参考答案</summary>
+    <div class="code" data-src="s-ex-ans" data-title="参考答案"></div>
+  </details>
+
+  <h3 id="sec26">再看三个错例</h3>
+  <div class="table-wrap">
+  <table>
+    <tr><th>错例</th><th>哪里错</th><th>正确做法</th></tr>
+    <tr><td><code>s_fb[y/8][x] = 1 &lt;&lt; (y%8);</code></td>
+      <td>赋值把同一字节里另外 7 个像素抹掉了</td><td><code>|=</code> 点亮、<code>&amp;=~</code> 熄灭</td></tr>
+    <tr><td>在 <code>OLED_Pixel()</code> 里直接发 I2C</td>
+      <td>一个点 40µs，一屏上百毫秒，控制环崩溃</td><td>只写显存，由 <code>OLED_Task()</code> 按页推</td></tr>
+    <tr><td><code>if (down) { delay_ms(20); if (down) 算按下; }</code></td>
+      <td>消抖用死等，20ms 里控制环停摆</td><td>累计计数，10ms 扫一次，不阻塞</td></tr>
+  </table>
+  </div>
+
+  <h2 id="test">9. 怎么验证它真的对了</h2>
+  <ul class="checks">
+    <li><input type="checkbox" id="c1"><label for="c1">上电屏亮，第一行是"嘻哈队"，不是乱码也不是空白</label></li>
+    <li><input type="checkbox" id="c2"><label for="c2">串口横幅显示 <code>OLED: OK</code>（无应答会打印"检查 PB10/PB11"）</label></li>
+    <li><input type="checkbox" id="c3"><label for="c3">短按 KEY4 能切到调试屏，再按切回来</label></li>
+    <li><input type="checkbox" id="c4"><label for="c4">主屏第 2 行的左右速度会随推车变化（推着车走，数字跟着变）</label></li>
+    <li><input type="checkbox" id="c5"><label for="c5">按 KEY3，屏上 <code>V</code> 后面的百分数每次 +20，到 140 后回到 60</label></li>
+    <li><input type="checkbox" id="c6"><label for="c6">跑题 1 过点时整屏闪一下反色（约 0.4 秒），LED 同时常亮 0.4 秒</label></li>
+    <li><input type="checkbox" id="c7"><label for="c7">到终点反色约 1.5 秒，LED 常亮 2 秒</label></li>
+    <li><input type="checkbox" id="c8"><label for="c8">按住 KEY4 超过 0.8 秒进入灰度校准，LED 开始 50ms 快闪</label></li>
+    <li><input type="checkbox" id="c9"><label for="c9">按住 KEY4 两秒再松，<b>只</b>触发一次长按，不会补一个短按</label></li>
+    <li><input type="checkbox" id="c10"><label for="c10">用逻辑分析仪看 PB11：每 100ms 有一阵突发，且突发之间总线安静（证明没有一直刷屏）</label></li>
+    <li><input type="checkbox" id="c11"><label for="c11">拔掉 OLED 上电，程序照常跑、串口照常打印（检测失败不阻塞）</label></li>
+  </ul>
+
+  <h2 id="pit">10. 踩过的坑</h2>
+  <div class="table-wrap">
+  <table>
+    <tr><th>现象</th><th>原因</th><th>这段代码怎么解决的</th></tr>
+    <tr><td>屏全黑，但初始化没报错</td><td>没开电荷泵 <code>0x8D 0x14</code></td><td><code>init[]</code> 里固定带上这一对</td></tr>
+    <tr><td>屏上全亮雪花</td><td>上电太早发命令，屏还没准备好</td><td><code>OLED_Init()</code> 先空转 200000 个 nop</td></tr>
+    <tr><td>字是反的 / 上下颠倒</td><td>扫描方向命令不对</td><td><code>0xA1 / 0xC8</code> 一对，改一个就会镜像</td></tr>
+    <tr><td>汉字显示成 <code>?</code></td><td>先判了 ASCII 再判汉字，<code>0x01</code> 落在 <code>&lt;0x20</code> 分支里</td><td><code>OLED_Str</code> 里汉字分支写在前面</td></tr>
+    <tr><td>源文件里的汉字变乱码</td><td>文件编码 GBK / UTF-8 不一致</td><td>源文件里一个汉字都不写，全用 <code>CN_xx</code> 宏</td></tr>
+    <tr><td>一画图车就顿一下</td><td>在绘图函数里发 I2C</td><td>只写显存，<code>OLED_Task</code> 一次推一页</td></tr>
+    <tr><td>屏只刷了上半部分</td><td>一次 <code>UI_Task</code> 只推了一页就以为刷完了</td><td>100ms 周期足够 8 次循环把 8 页推完</td></tr>
+    <tr><td>按一下键速度档跳好几格</td><td><code>Key_Get()</code> 只读不清</td><td>读走即清零</td></tr>
+    <tr><td>按住键一直触发长按</td><td>没有 <code>s_long_sent</code> 锁</td><td>发过长按就打标记，松开才清</td></tr>
+    <tr><td>PA15 一按就发热</td><td>把 KEY4 配成了推挽输出</td><td>只配 <code>GPIO_Mode_IPU</code> 输入</td></tr>
+    <tr><td>按键偶尔"自己按了一下"</td><td>引脚悬空 / 没开内部上拉</td><td><code>IPU</code> + 按键另一端接 GND</td></tr>
+    <tr><td>反色卡住不恢复</td><td>用无符号比较 <code>now &gt;= until</code>，回绕时永远不成立</td><td>改成 <code>(int32_t)(now - until) &gt;= 0</code></td></tr>
+  </table>
+  </div>
+
+  <div class="card flat">
+    <h3 style="margin-top:0" id="sec27">下一步</h3>
+    <p class="small">到这里十个模块就全拆完了。回到 <a href="m-motor.html">电机驱动</a> 重看一遍，
+      你会发现每一项"为什么这么写"背后都对应着一个具体的失败：烧驱动、冲出场、丢计数、卡死主循环。
+      再往下就是 <a href="theory.html">控制与几何速查</a> 和 <a href="debug.html">调参与故障诊断</a>。</p>
+  </div>
+
+</div>
+</main>
+
+<!-- ==================== 代码源 ==================== -->
+<script type="text/plain" id="s-cnfont">
+/* 汉字字节码: 0x01 起, 与 OLED_ShowChar 里 c<0x20 的分支对应 */
+#define CN_XI     "\x01"   /* 嘻 */
+#define CN_HA     "\x02"   /* 哈 */
+#define CN_DUI    "\x03"   /* 队 */
+#define CN_LUN    "\x04"   /* 轮 */
+#define CN_TAI    "\x05"   /* 胎 */
+#define CN_ZHI    "\x06"   /* 直 */
+#define CN_JING   "\x07"   /* 径 */
+#define CN_SU     "\x08"   /* 速 */
+#define CN_DU     "\x09"   /* 度 */
+#define CN_MO     "\x0A"   /* 模 */
+#define CN_SHI    "\x0B"   /* 式 */
+#define CN_TING   "\x0C"   /* 停 */
+#define CN_CHE    "\x0D"   /* 车 */
+#define CN_LI     "\x0E"   /* 里 */
+#define CN_CHENG  "\x0F"   /* 程 */
+#define CN_JIAO   "\x10"   /* 校 */
+#define CN_ZHUN   "\x11"   /* 准 */
+#define CN_ZUO    "\x12"   /* 左 */
+#define CN_YOU    "\x13"   /* 右 */
+#define CN_QI     "\x14"   /* 启 */
+#define CN_DONG   "\x15"   /* 动 */
+
+#define CN_COUNT   21
+
+/* 汉字点阵表: 只在 oled.c 里展开 (定义 OLED_CN_FONT_IMPL), 其它文件只用上面的 CN_xx 宏 */
+#ifdef OLED_CN_FONT_IMPL
+static const uint8_t CN_FONT[CN_COUNT][32] = {
+</script>
+
+<script type="text/plain" id="s-init">
+uint8_t OLED_Init(void)
+{
+    static const uint8_t init[] = {
+        0xAE,               /* 关显示 */
+        0xD5, 0x80,         /* 时钟 */
+        0xA8, 0x3F,         /* 64 行 */
+        0xD3, 0x00,         /* 无偏移 */
+        0x40,               /* 起始行 0 */
+        0x8D, 0x14,         /* 开电荷泵 */
+        0x20, 0x02,         /* 页寻址 */
+        0xA1, 0xC8,         /* 左右/上下翻转: 正常方向 */
+        0xDA, 0x12,
+        0x81, 0xCF,         /* 对比度 */
+        0xD9, 0xF1,
+        0xDB, 0x40,
+        0xA4, 0xA6,         /* 正常显示, 不反色 */
+        0xAF                /* 开显示 */
+    };
+    volatile uint32_t d;
+
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB, ENABLE);
+    for (d = 0; d < 200000; d++) { __asm volatile ("nop"); }   /* 等屏上电 */
+
+    s_ok = Detect();
+    Cmd(init, sizeof(init));
+    OLED_Clear();
+    for (d = 0; d < 8; d++) SendPage((uint8_t)d);
+    s_dirty = 0;
+    return s_ok;
+}
+</script>
+
+<script type="text/plain" id="s-page">
+#define OLED_ADDR   0x78
+
+static SI2C_t  s_bus = { PIN_OLED_PORT, PIN_OLED_A, PIN_OLED_B, 6 };
+static uint8_t s_fb[8][128];
+static uint8_t s_dirty = 0;         /* bit i = 第 i 页需要刷 */
+static uint8_t s_ok = 0;
+static uint8_t s_addr = OLED_ADDR;
+
+static void Cmd(const uint8_t *c, uint8_t n)
+{
+    uint8_t i;
+    SI2C_Start(&s_bus);
+    SI2C_Write(&s_bus, s_addr);
+    SI2C_Write(&s_bus, 0x00);               /* 后面全是命令 */
+    for (i = 0; i < n; i++) SI2C_Write(&s_bus, c[i]);
+    SI2C_Stop(&s_bus);
+}
+
+static void SendPage(uint8_t p)
+{
+    uint8_t i;
+    uint8_t c[3];
+    c[0] = (uint8_t)(0xB0 + p);
+    c[1] = (uint8_t)(0x00 | (OLED_COL_OFFSET & 0x0F));
+    c[2] = (uint8_t)(0x10 | (OLED_COL_OFFSET >> 4));
+    Cmd(c, 3);
+
+    SI2C_Start(&s_bus);
+    SI2C_Write(&s_bus, s_addr);
+    SI2C_Write(&s_bus, 0x40);               /* 后面全是数据 */
+    for (i = 0; i < 128; i++) SI2C_Write(&s_bus, s_fb[p][i]);
+    SI2C_Stop(&s_bus);
+}
+</script>
+
+<script type="text/plain" id="s-pixel">
+void OLED_Pixel(int16_t x, int16_t y, uint8_t on)
+{
+    if (x < 0 || x > 127 || y < 0 || y > 63) return;
+    if (on) s_fb[y >> 3][x] |=  (uint8_t)(1 << (y & 7));
+    else    s_fb[y >> 3][x] &= (uint8_t)~(1 << (y & 7));
+}
+</script>
+
+<script type="text/plain" id="s-line">
+void OLED_Line(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
+{
+    int16_t dx = (x1 > x0) ? (x1 - x0) : (x0 - x1);
+    int16_t dy = (y1 > y0) ? (y0 - y1) : (y1 - y0);
+    int16_t sx = (x0 < x1) ? 1 : -1, sy = (y0 < y1) ? 1 : -1;
+    int16_t err = dx + dy, e2;
+    for (;;)
+    {
+        OLED_Pixel(x0, y0, 1);
+        if (x0 == x1 && y0 == y1) break;
+        e2 = (int16_t)(2 * err);
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+
+void OLED_Circle(int16_t cx, int16_t cy, int16_t r)
+{
+    int16_t x = r, y = 0, e = (int16_t)(1 - r);
+    while (x >= y)
+    {
+        OLED_Pixel(cx + x, cy + y, 1); OLED_Pixel(cx - x, cy + y, 1);
+        OLED_Pixel(cx + x, cy - y, 1); OLED_Pixel(cx - x, cy - y, 1);
+        OLED_Pixel(cx + y, cy + x, 1); OLED_Pixel(cx - y, cy + x, 1);
+        OLED_Pixel(cx + y, cy - x, 1); OLED_Pixel(cx - y, cy - x, 1);
+        y++;
+        if (e < 0) e += (int16_t)(2 * y + 1);
+        else { x--; e += (int16_t)(2 * (y - x) + 1); }
+    }
+}
+</script>
+
+<script type="text/plain" id="s-str">
+/* 返回写完后的 x */
+uint8_t OLED_Str(uint8_t x, uint8_t page, const char *s)
+{
+    uint8_t i;
+    if (page > 6) return x;
+    while (*s)
+    {
+        uint8_t c = (uint8_t)*s++;
+        if (c >= 1 && c <= CN_COUNT)                /* 汉字 16x16 */
+        {
+            const uint8_t *g = CN_FONT[c - 1];
+            if (x > 112) break;
+            for (i = 0; i < 16; i++)
+            {
+                s_fb[page][x + i]     = g[i];
+                s_fb[page + 1][x + i] = g[16 + i];
+            }
+            x += 16;
+        }
+        else                                        /* ASCII 8x16 */
+        {
+            const uint8_t *g;
+            if (c < 0x20 || c > 0x7E) c = '?';
+            if (x > 120) break;
+            g = &F8X16[(c - 0x20) * 16];
+            for (i = 0; i < 8; i++)
+            {
+                s_fb[page][x + i]     = g[i];
+                s_fb[page + 1][x + i] = g[8 + i];
+            }
+            x += 8;
+        }
+    }
+    return x;
+}
+</script>
+
+<script type="text/plain" id="s-task">
+void OLED_Invert(uint8_t on)
+{
+    uint8_t c = on ? 0xA7 : 0xA6;
+    Cmd(&c, 1);
+}
+
+void OLED_Flush(void) { s_dirty = 0xFF; }
+
+void OLED_Task(void)
+{
+    uint8_t p;
+    if (!s_dirty) return;
+    for (p = 0; p < 8; p++)
+    {
+        if (s_dirty & (1 << p))
+        {
+            SendPage(p);
+            s_dirty &= (uint8_t)~(1 << p);
+            return;                                 /* 一次只推一页 */
+        }
+    }
+}
+</script>
+
+<script type="text/plain" id="s-main">
+static void DrawMain(void)
+{
+    char buf[24], *p;
+    uint8_t st = Control_State();
+
+    /* 第 1 行: 嘻哈队 + 模式 + 状态 */
+    OLED_Str(0, 0, CN_XI CN_HA CN_DUI);
+    p = PutStr(buf, "M");
+    p = PutInt(p, Control_GetMode(), 1, 0);
+    *p++ = ' '; *p = 0;
+    switch (st)
+    {
+        case ST_IDLE:  PutStr(p, "READY"); break;
+        case ST_CAL:   PutStr(p, "CAL.."); break;
+        case ST_ARM:   PutStr(p, "WAIT."); break;
+        case ST_FAULT: p = PutStr(p, "ERR"); PutInt(p, Control_Fault(), 1, 0); break;
+        case ST_TEST:  PutStr(p, "TEST."); break;
+        case ST_SPIN:  PutStr(p, "SPIN."); break;
+        default:       PutSec(p, Control_RunMs()); break;   /* 运行中 / 跑完: 用时 */
+    }
+    OLED_Str(56, 0, buf);
+
+    /* 第 2 行: 左右轮速度 mm/s */
+    OLED_Str(0, 2, CN_ZUO);
+    PutInt(buf, (int32_t)Control_VL(), 4, 1);
+    OLED_Str(16, 2, buf);
+    OLED_Str(64, 2, CN_YOU);
+    PutInt(buf, (int32_t)Control_VR(), 4, 1);
+    OLED_Str(80, 2, buf);
+
+    /* 第 3/4 行: 轮胎图片 + 直径 + 速度档 */
+    DrawTire(0, 32);
+    OLED_Str(36, 4, CN_LUN CN_TAI CN_ZHI CN_JING);
+    p = PutInt(buf, (int32_t)(g_par.wheel_d + 0.5f), 0, 0);
+    PutStr(p, "mm");
+    OLED_Str(36, 6, buf);
+    p = PutStr(buf, "V");
+    p = PutInt(p, Control_GetSpeedPct(), 0, 0);
+    PutStr(p, "%");
+    OLED_Str(84, 6, buf);
+}
+</script>
+
+<script type="text/plain" id="s-tire">
+static void DrawTire(int16_t x0, int16_t y0)
+{
+    int16_t cx = (int16_t)(x0 + 15), cy = (int16_t)(y0 + 15);
+    uint8_t i;
+
+    OLED_Circle(cx, cy, 15);
+    OLED_Circle(cx, cy, 14);
+    for (i = 0; i < 12; i++)                        /* 胎纹 */
+    {
+        float a = i * 0.5235988f;
+        float c = F_Cos(a), s = F_Sin(a);
+        OLED_Line((int16_t)(cx + 11.5f * c), (int16_t)(cy + 11.5f * s),
+                  (int16_t)(cx + 13.5f * c), (int16_t)(cy + 13.5f * s));
+    }
+    OLED_Circle(cx, cy, 8);                         /* 轮辋 */
+    for (i = 0; i < 5; i++)                         /* 辐条 */
+    {
+        float a = -1.5708f + i * 1.2566371f;
+        OLED_Line((int16_t)(cx + 2.5f * F_Cos(a)), (int16_t)(cy + 2.5f * F_Sin(a)),
+                  (int16_t)(cx + 7.5f * F_Cos(a)), (int16_t)(cy + 7.5f * F_Sin(a)));
+    }
+    OLED_FillRect((int16_t)(cx - 1), (int16_t)(cy - 1), 3, 3, 1);   /* 轴心 */
+
+    /* 直径标注: 穿过圆心的水平线, 两端箭头顶到外胎 */
+    OLED_FillRect((int16_t)(cx - 15), (int16_t)(cy - 1), 31, 3, 0); /* 先擦出一条白缝 */
+    OLED_Line((int16_t)(cx - 14), cy, (int16_t)(cx + 14), cy);
+    OLED_Line((int16_t)(cx - 14), cy, (int16_t)(cx - 11), (int16_t)(cy - 3));
+    OLED_Line((int16_t)(cx - 14), cy, (int16_t)(cx - 11), (int16_t)(cy + 3));
+    OLED_Line((int16_t)(cx + 14), cy, (int16_t)(cx + 11), (int16_t)(cy - 3));
+    OLED_Line((int16_t)(cx + 14), cy, (int16_t)(cx + 11), (int16_t)(cy + 3));
+}
+</script>
+
+<script type="text/plain" id="s-debug">
+static void DrawDebug(void)
+{
+    char buf[24], *p;
+    const float *b = Gray_Black();
+    const Pose_t *ps = Pose_Get();
+    uint8_t i;
+
+    /* 模式 / 圈 / 段 / 下一个点 / 航向来源 */
+    p = PutStr(buf, "M");
+    p = PutInt(p, Control_GetMode(), 1, 0);
+    p = PutStr(p, " L");
+    p = PutInt(p, Track_Lap(), 1, 0);
+    p = PutStr(p, "/");
+    p = PutInt(p, Track_LapTotal(), 1, 0);
+    p = PutStr(p, " >");
+    *p++ = Track_NextPoint(); *p = 0;
+    p = PutStr(p, Imu_Ok() ? " G" : " E");
+    OLED_Str(0, 0, buf);
+
+    /* 8 路灰度柱: 越黑越高 */
+    for (i = 0; i < GRAY_N; i++)
+    {
+        int16_t h = (int16_t)(b[i] * 15.0f + 0.5f);
+        OLED_Rect((int16_t)(i * 16 + 1), 16, 14, 16);
+        if (h > 0) OLED_FillRect((int16_t)(i * 16 + 2), (int16_t)(31 - h), 12, h, 1);
+    }
+
+    /* 航向角(度) + 线位置(mm) */
+    p = PutStr(buf, "Y");
+    p = PutInt(p, (int32_t)(F_Wrap(ps->yaw) * 57.29578f), 4, 1);
+    p = PutStr(p, " P");
+    PutInt(p, (int32_t)Gray_Pos(), 3, 1);
+    OLED_Str(0, 4, buf);
+
+    /* PWM 左右 + 故障名 */
+    p = PutInt(buf, (int32_t)Motor_GetOutL(), 3, 0);
+    *p++ = ' ';
+    p = PutInt(p, (int32_t)Motor_GetOutR(), 3, 0);
+    *p++ = ' ';
+    PutStr(p, Control_FaultName(Control_Fault()));
+    OLED_Str(0, 6, buf);
+}
+</script>
+
+<script type="text/plain" id="s-uitask">
+void UI_Prompt(uint16_t ms)
+{
+    s_inv_until = Sys_Millis() + ms;
+    if (!s_inv) { OLED_Invert(1); s_inv = 1; }
+}
+
+void UI_Task(void)
+{
+    uint32_t now = Sys_Millis();
+
+    if (s_inv && (int32_t)(now - s_inv_until) >= 0)
+    {
+        OLED_Invert(0);
+        s_inv = 0;
+    }
+
+    if (now - s_t_draw >= UI_PERIOD_MS)
+    {
+        s_t_draw = now;
+        OLED_Clear();
+        if (s_page == 0) DrawMain(); else DrawDebug();
+        OLED_Flush();
+    }
+    OLED_Task();
+}
+</script>
+
+<script type="text/plain" id="s-led">
+void Led_Event(uint8_t ev)
+{
+    s_ev = ev;
+    s_t0 = Sys_Millis();
+}
+
+void Led_Task(void)
+{
+    uint32_t t = Sys_Millis() - s_t0;
+    uint8_t on = 0;
+
+    switch (s_ev)
+    {
+        case LED_EV_POINT:
+            on = (t < 400);
+            if (t >= 400) s_ev = LED_EV_IDLE;
+            break;
+        case LED_EV_START:
+            on = (t < 120) || (t >= 240 && t < 360);
+            if (t >= 480) s_ev = LED_EV_IDLE;
+            break;
+        case LED_EV_STOP:  on = (t < 2000); break;              /* 停车后一直保持到下次事件 */
+        case LED_EV_FAULT: on = ((t / 80) & 1); break;
+        case LED_EV_ARM:   on = ((t / 150) & 1); break;
+        case LED_EV_CAL:   on = ((t / 50) & 1); break;
+        default:           on = ((Sys_Millis() % 2000) < 60); break;   /* 心跳 */
+    }
+    LedWrite(on ? LED_ON_LEVEL : !LED_ON_LEVEL);
+}
+</script>
+
+<script type="text/plain" id="s-key">
+void Key_Init(void)
+{
+    GPIO_InitTypeDef g = {0};
+    uint8_t i;
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA | RCC_APB2Periph_GPIOB, ENABLE);
+    g.GPIO_Mode = GPIO_Mode_IPU;            /* ★ 只做输入: 按键另一端是 GND */
+    g.GPIO_Speed = GPIO_Speed_2MHz;
+    for (i = 0; i < 4; i++)
+    {
+        g.GPIO_Pin = s_kp[i].pin;
+        GPIO_Init(s_kp[i].port, &g);
+    }
+}
+
+void Key_Scan(void)
+{
+    uint8_t i;
+    for (i = 0; i < 4; i++)
+    {
+        uint8_t down = ((s_kp[i].port->INDR & s_kp[i].pin) == 0);
+        if (down)
+        {
+            if (s_hold[i] < 60000) s_hold[i] += CONTROL_MS;
+            if (s_hold[i] >= 800 && !s_long_sent[i])
+            {
+                s_long_sent[i] = 1;
+                s_evk[i] = KEY_LONG;
+            }
+        }
+        else
+        {
+            if (s_hold[i] >= 20 && !s_long_sent[i]) s_evk[i] = KEY_SHORT;
+            s_hold[i] = 0;
+            s_long_sent[i] = 0;
+        }
+    }
+}
+
+uint8_t Key_Get(uint8_t idx)
+{
+    uint8_t e;
+    if (idx > 3) return KEY_NONE;
+    e = s_evk[idx];
+    s_evk[idx] = KEY_NONE;
+    return e;
+}
+</script>
+
+<script type="text/plain" id="s-loop">
+    while (1)
+    {
+        if (Sys_TakeCtrlFlag())
+        {
+            Key_Scan();
+            HandleKeys();
+            Control_Step();             /* 内部会刷新心跳 */
+        }
+        else
+        {
+            Shell_Task();
+            UI_Task();                  /* 最多推 1 页 OLED (~2ms) */
+        }
+        Led_Task();
+        Sys_WatchdogFeed();
+    }
+</script>
+
+<script type="text/plain" id="s-ex">
+/* 练习: 只填 TODO, 其余别改 */
+static uint8_t s_fb[8][128];
+static uint8_t s_dirty;
+static uint16_t s_hold[4];
+static uint8_t  s_evk[4], s_long_sent[4];
+
+/* TODO 1: 点亮/熄灭一个像素 (越界直接忽略, 不能踩到别的变量) */
+void OLED_Pixel(int16_t x, int16_t y, uint8_t on)
+{
+}
+
+/* TODO 2: 主循环调用: 每次最多推一页, 推完就返回 */
+void OLED_Task(void)
+{
+    /* 提示: SendPage(p) 是已有的发送函数 */
+}
+
+/* TODO 3: 每 10ms 调一次: 20ms 消抖 + 800ms 长按只发一次 */
+void Key_Scan(void)
+{
+    uint8_t i;
+    for (i = 0; i < 4; i++)
+    {
+        /* s_kp[i].port->INDR & s_kp[i].pin 为 0 表示按下 */
+    }
+}
+</script>
+
+<script type="text/plain" id="s-ex-ans">
+/* TODO 1 */
+void OLED_Pixel(int16_t x, int16_t y, uint8_t on)
+{
+    if (x < 0 || x > 127 || y < 0 || y > 63) return;
+    if (on) s_fb[y >> 3][x] |=  (uint8_t)(1 << (y & 7));
+    else    s_fb[y >> 3][x] &= (uint8_t)~(1 << (y & 7));
+}
+
+/* TODO 2 */
+void OLED_Task(void)
+{
+    uint8_t p;
+    if (!s_dirty) return;
+    for (p = 0; p < 8; p++)
+    {
+        if (s_dirty & (1 << p))
+        {
+            SendPage(p);
+            s_dirty &= (uint8_t)~(1 << p);
+            return;                        /* ★ 一次只推一页, 剩下的下次再说 */
+        }
+    }
+}
+
+/* TODO 3 */
+void Key_Scan(void)
+{
+    uint8_t i;
+    for (i = 0; i < 4; i++)
+    {
+        uint8_t down = ((s_kp[i].port->INDR & s_kp[i].pin) == 0);
+        if (down)
+        {
+            if (s_hold[i] < 60000) s_hold[i] += CONTROL_MS;   /* 10ms 一拍 */
+            if (s_hold[i] >= 800 && !s_long_sent[i])
+            {
+                s_long_sent[i] = 1;                            /* 锁: 长按只发一次 */
+                s_evk[i] = KEY_LONG;
+            }
+        }
+        else
+        {
+            if (s_hold[i] >= 20 && !s_long_sent[i]) s_evk[i] = KEY_SHORT;
+            s_hold[i] = 0;
+            s_long_sent[i] = 0;                                /* 松开才解锁 */
+        }
+    }
+}
+</script>
+
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  var $ = Site.$;
+  var S = 5;                       /* 一个 OLED 像素放大成 5 个屏幕像素 */
+
+  /* ============ 1. OLED 模拟器 ============ */
+  var cv = document.getElementById('oledCv');
+  var ctx = cv.getContext('2d');
+  var page = 0, inv = false, grid = false;
+
+  var FG = '#8fe6ff', BG = '#05080e';
+  var FG_INV = '#0a1622', BG_INV = '#dceeff';
+
+  function ascii(s, x, y, size){
+    ctx.font = (size || 14) + 'px "Cascadia Code",Consolas,monospace';
+    ctx.fillText(s, x, y);
+  }
+  function cjk(s, x, y, size){
+    ctx.font = (size || 16) + 'px "Microsoft YaHei","PingFang SC",sans-serif';
+    ctx.fillText(s, x, y);
+  }
+
+  function drawTire(cx, cy, fg, bg){
+    var i, a, c, s;
+    ctx.strokeStyle = fg;
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.arc(cx, cy, 15, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath(); ctx.arc(cx, cy, 14, 0, Math.PI * 2); ctx.stroke();
+    for (i = 0; i < 12; i++){
+      a = i * 0.5235988;
+      c = Math.cos(a); s = Math.sin(a);
+      ctx.beginPath();
+      ctx.moveTo(cx + 11.5 * c, cy + 11.5 * s);
+      ctx.lineTo(cx + 13.5 * c, cy + 13.5 * s);
+      ctx.stroke();
+    }
+    ctx.beginPath(); ctx.arc(cx, cy, 8, 0, Math.PI * 2); ctx.stroke();
+    for (i = 0; i < 5; i++){
+      a = -1.5708 + i * 1.2566371;
+      ctx.beginPath();
+      ctx.moveTo(cx + 2.5 * Math.cos(a), cy + 2.5 * Math.sin(a));
+      ctx.lineTo(cx + 7.5 * Math.cos(a), cy + 7.5 * Math.sin(a));
+      ctx.stroke();
+    }
+    ctx.fillStyle = fg;
+    ctx.fillRect(cx - 1, cy - 1, 3, 3);
+    /* 直径标注: 先擦一条白缝, 再画线和箭头 */
+    ctx.fillStyle = bg;
+    ctx.fillRect(cx - 15, cy - 1, 31, 3);
+    ctx.strokeStyle = fg;
+    ctx.beginPath();
+    ctx.moveTo(cx - 14, cy); ctx.lineTo(cx + 14, cy);
+    ctx.moveTo(cx - 14, cy); ctx.lineTo(cx - 11, cy - 3);
+    ctx.moveTo(cx - 14, cy); ctx.lineTo(cx - 11, cy + 3);
+    ctx.moveTo(cx + 14, cy); ctx.lineTo(cx + 11, cy - 3);
+    ctx.moveTo(cx + 14, cy); ctx.lineTo(cx + 11, cy + 3);
+    ctx.stroke();
+  }
+
+  function drawMain(fg, bg){
+    cjk('嘻哈队', 0, 0, 16);
+    ascii('M3 12.3s', 56, 2, 14);
+
+    cjk('左', 0, 16, 16);
+    ascii('+412', 17, 18, 14);
+    cjk('右', 64, 16, 16);
+    ascii('+398', 81, 18, 14);
+
+    drawTire(15, 47, fg, bg);
+    cjk('轮胎直径', 36, 32, 16);
+    ascii('65mm', 36, 50, 14);
+    ascii('V100%', 84, 50, 14);
+  }
+
+  var BARS = [0.14, 0.92, 0.31, 0.22, 0.10, 0.86, 0.19, 0.12];
+
+  function drawDebug(fg, bg){
+    ascii('M3 L1/4 >C G', 0, 2, 14);
+
+    var i, h;
+    ctx.strokeStyle = fg;
+    ctx.lineWidth = 1;
+    for (i = 0; i < 8; i++){
+      ctx.strokeRect(i * 16 + 1.5, 16.5, 13, 15);
+      h = Math.round(BARS[i] * 15);
+      if (h > 0){ ctx.fillStyle = fg; ctx.fillRect(i * 16 + 2, 31 - h, 12, h); }
+    }
+
+    ascii('Y +12 P +3', 0, 34, 14);
+    ascii(' 62  58 STALL', 0, 50, 14);
+  }
+
+  function drawOled(){
+    ctx.setTransform(S, 0, 0, S, 0, 0);
+    var bg = inv ? BG_INV : BG;
+    var fg = inv ? FG_INV : FG;
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, 128, 64);
+    ctx.fillStyle = fg;
+    ctx.textBaseline = 'top';
+
+    if (page === 0) drawMain(fg, bg); else drawDebug(fg, bg);
+
+    if (grid){
+      ctx.save();
+      ctx.strokeStyle = 'rgba(56,189,248,.55)';
+      ctx.lineWidth = 0.4;
+      ctx.setLineDash([2, 2]);
+      for (var p = 1; p < 8; p++){
+        ctx.beginPath();
+        ctx.moveTo(0, p * 8);
+        ctx.lineTo(128, p * 8);
+        ctx.stroke();
+      }
+      ctx.restore();
+      ctx.fillStyle = 'rgba(56,189,248,.85)';
+      ctx.font = '5px Consolas,monospace';
+      for (var q = 0; q < 8; q++) ctx.fillText('P' + q, 121, q * 8 + 1);
+    }
+
+    $('#oledOut').innerHTML =
+      '<span class="k">当前页    </span>' + (page === 0 ? '主屏 → DrawMain()' : '调试屏 → DrawDebug()') + '\n' +
+      '<span class="k">反色      </span>' + (inv ? '0xA7 整屏反色（OLED_Invert(1)）' : '0xA6 正常（OLED_Invert(0)）') + '\n' +
+      '<span class="k">刷新      </span>OLED_Flush() 把 s_dirty 置 0xFF → OLED_Task() 每次推 1 页，8 次推完\n' +
+      '<span class="k">像素      </span>' + (grid ? '虚线每 8 行一页；一页 = 128 字节，一个字节管一列的 8 个像素' : '勾"显示页边界"看 8 行一页怎么切');
+  }
+
+  $('#pgMain').addEventListener('click', function(){
+    page = 0;
+    $('#pgMain').className = 'btn primary';
+    $('#pgDbg').className = 'btn';
+    drawOled();
+  });
+  $('#pgDbg').addEventListener('click', function(){
+    page = 1;
+    $('#pgDbg').className = 'btn primary';
+    $('#pgMain').className = 'btn';
+    drawOled();
+  });
+  $('#btnInv').addEventListener('click', function(){
+    inv = !inv;
+    this.className = 'btn' + (inv ? ' primary' : '');
+    this.textContent = inv ? '反色 0xA7（开）' : '反色 0xA7';
+    drawOled();
+  });
+  $('#btnGrid').addEventListener('click', function(){
+    grid = !grid;
+    this.className = 'btn' + (grid ? ' primary' : '');
+    drawOled();
+  });
+
+  /* ============ 2. LED 时间轴 ============ */
+  var lcv = document.getElementById('ledCv');
+  var lctx = lcv.getContext('2d');
+  var curEv = 'IDLE';
+  var LED_NAME = { IDLE:'心跳', POINT:'过点', START:'发车', STOP:'终点',
+                   FAULT:'故障', ARM:'倒计时', CAL:'校准' };
+
+  /* 和 Led_Task() 的 switch 一模一样 */
+  function ledOn(ev, t){
+    switch (ev){
+      case 'POINT': return t < 400;
+      case 'START': return t < 120 || (t >= 240 && t < 360);
+      case 'STOP':  return t < 2000;
+      case 'FAULT': return (Math.floor(t / 80) & 1) === 1;
+      case 'ARM':   return (Math.floor(t / 150) & 1) === 1;
+      case 'CAL':   return (Math.floor(t / 50) & 1) === 1;
+      default:      return (t % 2000) < 60;
+    }
+  }
+
+  function drawLed(){
+    var W = 640, H = 140;
+    var dpr = window.devicePixelRatio || 1;
+    lcv.width = W * dpr; lcv.height = H * dpr;
+    lctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    lctx.clearRect(0, 0, W, H);
+
+    var padL = 60, padR = 16, padT = 18, padB = 26;
+    var x0 = padL, x1 = W - padR, y0 = padT, y1 = H - padB;
+    var T = 2000;
+    var px = function (t){ return x0 + t / T * (x1 - x0); };
+
+    /* 网格 */
+    lctx.strokeStyle = '#1b2534';
+    lctx.lineWidth = 1;
+    lctx.font = '10px Consolas,monospace';
+    lctx.fillStyle = '#5d7189';
+    for (var g = 0; g <= 4; g++){
+      var t = g * 500, x = px(t);
+      lctx.beginPath(); lctx.moveTo(x, y0); lctx.lineTo(x, y1); lctx.stroke();
+      lctx.textAlign = 'center'; lctx.textBaseline = 'top';
+      lctx.fillText(t + 'ms', x, y1 + 6);
+    }
+
+    /* 灯带: 每 5ms 采样一个方块 */
+    var step = 5;
+    lctx.fillStyle = '#38bdf8';
+    for (var tt = 0; tt < T; tt += step){
+      if (ledOn(curEv, tt)){
+        lctx.fillRect(px(tt), y0 + 10, Math.max(1, px(tt + step) - px(tt) + 0.5), y1 - y0 - 20);
+      }
+    }
+
+    /* 边框 + 标签 */
+    lctx.strokeStyle = '#2f3d55';
+    lctx.strokeRect(x0, y0 + 10, x1 - x0, y1 - y0 - 20);
+    lctx.fillStyle = '#9fb0c8';
+    lctx.textAlign = 'left'; lctx.textBaseline = 'middle';
+    lctx.font = '12px Consolas,monospace';
+    lctx.fillText('PB0', 16, (y0 + y1) / 2);
+    lctx.fillStyle = '#6c7f9a';
+    lctx.font = '10.5px Consolas,monospace';
+    lctx.textAlign = 'left'; lctx.textBaseline = 'bottom';
+    lctx.fillText('LED_EV_' + curEv + '  (' + LED_NAME[curEv] + ')', x0, y0 + 8);
+
+    var ms = 0;
+    for (var k = 0; k < T; k++) if (ledOn(curEv, k)) ms++;
+    var periods = { IDLE:'2000ms 一闪（60ms 亮）', POINT:'常亮 400ms 后自动回 IDLE',
+                    START:'亮 120 / 灭 120 / 亮 120，480ms 后回 IDLE', STOP:'常亮 2000ms，不回落',
+                    FAULT:'80ms 亮 / 80ms 灭', ARM:'150ms 亮 / 150ms 灭', CAL:'50ms 亮 / 50ms 灭' };
+    $('#ledOut').innerHTML =
+      '<span class="k">事件      </span>LED_EV_' + curEv + ' = ' + LED_NAME[curEv] + '\n' +
+      '<span class="k">规律      </span>' + periods[curEv] + '\n' +
+      '<span class="k">2s 内亮  </span>' + ms + ' ms（占 ' + (ms / 20).toFixed(0) + '%）\n' +
+      '<span class="k">怎么算    </span>on = f(事件, t)，t = Sys_Millis() - s_t0，纯算术、不阻塞';
+  }
+
+  var evBtns = document.querySelectorAll('[data-ev]');
+  for (var i = 0; i < evBtns.length; i++){
+    evBtns[i].addEventListener('click', function(){
+      curEv = this.getAttribute('data-ev');
+      for (var j = 0; j < evBtns.length; j++) evBtns[j].className = 'btn';
+      this.className = 'btn primary';
+      drawLed();
+    });
+  }
+
+  drawOled();
+  drawLed();
+})();
+</script>
+</body>
+</html>

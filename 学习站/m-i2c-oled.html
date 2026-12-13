@@ -1,0 +1,650 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 4 · 软件 I2C 与 OLED · 循迹小车拆解</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="m-i2c-oled">
+<div id="sidebar"></div>
+<button id="mobileBtn">☰</button>
+<div id="toc"></div>
+
+<main id="main">
+<div class="wrap">
+
+  <div class="topbar">
+    <div class="crumb">模块 04 / 10 · <b>人机与总线</b></div>
+    <div class="spacer"></div>
+    <span class="pill">i2c_soft.c</span><span class="pill gray">oled.c</span><span class="pill gray">SSD1306</span>
+  </div>
+
+  <h1>软件 I2C 与 OLED</h1>
+  <p class="muted">用两根普通 GPIO，靠"手动翻转电平"实现一条总线。<b>105 行代码，让两颗不同厂家的芯片都能说话。</b></p>
+
+  <h2 id="why">它到底要解决什么问题</h2>
+  <p>这颗 MCU 要接两个 I2C 器件：OLED（SSD1306）和陀螺仪（MPU6050）。它们可能同地址、可能接在不同的引脚上，而且——最关键——<b>它们会掉线</b>。</p>
+
+  <div class="table-wrap">
+  <table>
+    <tr><th>需求</th><th>约束</th><th>代码里的对策</th></tr>
+    <tr><td>同时接两个 I2C 器件</td><td>硬件 I2C 只有 1~2 路，还可能被别的功能占用</td><td>软件 I2C：每组器件自己选两根引脚</td></tr>
+    <tr><td>器件掉线不能拖死系统</td><td>硬件 I2C 在读一个不存在的器件时会一直等</td><td>所有等待都是固定拍数，没有 while 死等</td></tr>
+    <tr><td>OLED 要显示中文和数字</td><td>屏幕只有 128×64 单色，没有字库</td><td>自己做显存 + 点阵字库 + 绘图函数</td></tr>
+    <tr><td>刷新不能卡住控制周期</td><td>整屏 1KB，一次性传要 20ms 以上</td><td>脏页位图，每次只推一页</td></tr>
+    <tr><td>接线可能接反</td><td>比赛现场没时间排查</td><td>初始化时自动试 SDA/SCL 互换 + 两个地址</td></tr>
+  </table>
+  </div>
+
+  <div class="note">
+    <b>为什么不用硬件 I2C</b>
+    不是"硬件不好"，而是这套系统里<b>鲁棒性 &gt; 性能</b>。硬件 I2C 一旦从机把 SDA 拉死，外设就卡在"等总线"状态，必须复位外设才能恢复；
+    软件 I2C 最坏情况只是读到 <code>0xFF</code>（全 1 = 没人应答），上层发现数据不对就跳过这一帧，主循环照常跑。
+    <b>对在跑的车来说，"读到坏数据"远好于"卡住"。</b>
+  </div>
+
+  <h2 id="elec">I2C 的电气与时序</h2>
+  <p>I2C 只有两根线，靠电平的<b>先后顺序</b>传递信息：</p>
+
+  <div class="table-wrap">
+  <table>
+    <tr><th>线</th><th>方向</th><th>输出模式</th><th>为什么</th></tr>
+    <tr><td>SCL（时钟）</td><td>主机 → 从机</td><td><b>推挽</b></td><td>时钟要陡、要有力，推挽才能快速拉高拉低</td></tr>
+    <tr><td>SDA（数据）</td><td>双向</td><td><b>开漏</b> + 上拉</td><td>主机和从机都要能拉低这条线；开漏才能"线与"</td></tr>
+  </table>
+  </div>
+
+  <div class="warn">
+    <b>为什么 SDA 必须开漏</b>
+    如果配成推挽，主机输出高电平时会主动把线拉到 3.3V；此时从机想把线拉低来应答，就会变成两个管脚对拉 —— 轻则读不到 ACK，
+    重则长期大电流烧脚。开漏输出只有"拉低"和"放手"两种状态，靠外部上拉电阻恢复高电平，双方才不会打架。
+  </div>
+
+  <h4>四种基本动作</h4>
+  <div class="table-wrap">
+  <table>
+    <tr><th>动作</th><th>SCL</th><th>SDA</th><th>含义</th></tr>
+    <tr><td>START</td><td>高</td><td>高 → 低</td><td>"我要开始说话了"</td></tr>
+    <tr><td>数据位</td><td>低时变，高时采样</td><td>0 或 1</td><td><b>SCL 高电平期间 SDA 必须稳定</b></td></tr>
+    <tr><td>ACK</td><td>第 9 个时钟</td><td>从机拉低</td><td>"收到了"</td></tr>
+    <tr><td>STOP</td><td>高</td><td>低 → 高</td><td>"说完了"</td></tr>
+  </table>
+  </div>
+  <p class="small muted">记法：<b>SCL 高电平期间 SDA 变化 = 开始/停止；SCL 低电平期间 SDA 变化 = 数据。</b>这是 I2C 唯一需要背的一句话。</p>
+
+  <div class="fig">
+    <canvas id="waveCv" data-h="330"></canvas>
+    <div class="cap">一次"写命令"的完整时序。点「下一步」逐拍推进，蓝框是当前时钟</div>
+  </div>
+
+  <div class="btnrow" style="margin:10px 0">
+    <button class="btn primary" id="wNext">下一步</button>
+    <button class="btn" id="wPlay">播放</button>
+    <button class="btn" id="wReset">重置</button>
+  </div>
+  <div class="out" id="wNote"></div>
+
+  <h2 id="pins">引脚与连接</h2>
+  <div class="table-wrap">
+  <table>
+    <tr><th>器件</th><th>SCL</th><th>SDA</th><th>7 位地址</th><th>8 位写地址</th></tr>
+    <tr><td>OLED (SSD1306)</td><td><code>PB10</code></td><td><code>PB11</code></td><td>0x3C / 0x3D</td><td>0x78 / 0x7A</td></tr>
+    <tr><td>MPU6050</td><td><code>PB6</code></td><td><code>PB7</code></td><td>0x68 / 0x69</td><td>0xD0 / 0xD2</td></tr>
+  </table>
+  </div>
+  <p class="small"><code>i2c_soft.c</code> 不写死引脚：它收一个 <code>SI2C_t</code> 结构体 <code>{port, scl, sda, dly}</code>，
+  所以同一份代码能驱动两组不同引脚的总线。这是"驱动层不该认识具体硬件"的典型例子。</p>
+
+  <div class="code" data-src="s-init" data-title="i2c_soft.c · SI2C_Init()  第 21–43 行"></div>
+
+  <p class="small">注意第 37~41 行那 9 个时钟。它的作用是<b>解锁总线</b>：如果 MCU 上次复位时从机正卡在"读"状态，它会一直把 SDA 拉低，
+  这时候你发 START 也没人理。打 9 个时钟让从机把剩下的位吐完，它自然就放手了。这是 I2C 的经典救场动作，很多人不知道。</p>
+
+  <h2 id="manual">手册依据</h2>
+
+  <h3 id="sec1">SSD1306 的命令</h3>
+  <p>发数据前先发一个<b>控制字节</b>，告诉屏"后面这串是命令还是像素"：</p>
+  <div class="table-wrap">
+  <table>
+    <tr><th>控制字节</th><th>含义</th></tr>
+    <tr><td><code>0x00</code></td><td>后面全是命令（Co=0, D/C#=0）</td></tr>
+    <tr><td><code>0x40</code></td><td>后面全是显存数据（Co=0, D/C#=1）</td></tr>
+  </table>
+  </div>
+
+  <div class="table-wrap">
+  <table>
+    <tr><th>命令</th><th>作用</th><th>本工程设的值</th></tr>
+    <tr><td><code>0xAE</code> / <code>0xAF</code></td><td>关显示 / 开显示</td><td>初始化开头关，结尾开</td></tr>
+    <tr><td><code>0xD5</code></td><td>显示时钟分频</td><td>0x80</td></tr>
+    <tr><td><code>0xA8</code></td><td>多路复用比（行数）</td><td>0x3F = 64 行</td></tr>
+    <tr><td><code>0x8D</code></td><td>电荷泵</td><td><b>0x14 = 开</b>，不开屏幕不亮</td></tr>
+    <tr><td><code>0x20</code></td><td>寻址模式</td><td>0x02 = 页寻址</td></tr>
+    <tr><td><code>0xA1</code> / <code>0xC8</code></td><td>列/行扫描方向</td><td>都翻转 = 正常朝向</td></tr>
+    <tr><td><code>0xB0+p</code></td><td>选择第 p 页（0~7）</td><td>推一页前先发</td></tr>
+    <tr><td><code>0xA6</code> / <code>0xA7</code></td><td>正常 / 反色显示</td><td>提示闪烁时用 0xA7</td></tr>
+  </table>
+  </div>
+
+  <h3 id="sec2">CH32 的 GPIO 寄存器</h3>
+  <div class="table-wrap">
+  <table>
+    <tr><th>寄存器</th><th>作用</th><th>本工程怎么用</th></tr>
+    <tr><td><code>BSHR</code></td><td>低 16 位置位，高 16 位清零</td><td><code>BSHR = pin</code> 就是把该脚拉高</td></tr>
+    <tr><td><code>BCR</code></td><td>低 16 位清零</td><td><code>BCR = pin</code> 拉低</td></tr>
+    <tr><td><code>INDR</code></td><td>输入电平</td><td>读 ACK：<code>(INDR &amp; pin) != 0</code></td></tr>
+    <tr><td><code>CFGLR/CFGHR</code></td><td>引脚模式（每脚 4 位）</td><td>由 <code>GPIO_Init</code> 代填</td></tr>
+  </table>
+  </div>
+  <p class="small muted">用 BSHR/BCR 而不是库函数 <code>GPIO_WriteBit</code>，是因为它是一条指令直接写寄存器，没有函数调用开销 ——
+  软件 I2C 每个位都要翻两次电平，省下来的时间很可观。</p>
+
+  <h2 id="calc">关键计算：这套软件 I2C 跑多快</h2>
+  <div class="kv"><dt>一个位</dt><dd>SCL 低 + 高，各 <code>Dly(dly=6)</code>，每拍 6 个 nop ≈ 200ns 量级 → 一位约 0.5~1µs</dd></div>
+  <div class="kv"><dt>一个字节</dt><dd>8 位 + 1 个 ACK 时钟 = <b>9 个时钟</b></dd></div>
+  <div class="kv"><dt>一页</dt><dd>起始 + 地址 + 控制字 + 128 字节 ≈ 131×9 ≈ 1180 个时钟 ≈ <b>2~3ms</b></dd></div>
+  <div class="kv"><dt>整屏</dt><dd>8 页 × 2~3ms = <b>16~24ms</b></dd></div>
+  <div class="kv"><dt>结论</dt><dd>一次全推要 20ms 左右，而控制周期只有 10ms —— <b>绝对不能一次推完</b>，必须分 8 次</dd></div>
+
+  <div class="tip">
+    <b>这就是 s_dirty 存在的唯一理由</b>
+    如果绘图时直接发 I2C，画 128 个像素就是 128 次总线事务，主循环会被切成碎片。
+    正确做法是：绘图只写内存（微秒级），最后用一个位图标记"哪几页脏了"，<code>OLED_Task</code> 每次只处理一页就返回。
+  </div>
+
+  <h2 id="code">代码逐段拆</h2>
+
+  <h3 id="sec3">6.1 起始与停止</h3>
+  <div class="code" data-src="s-startstop" data-title="i2c_soft.c · SI2C_Start() / SI2C_Stop()  第 45–57 行"></div>
+  <p class="small">START 的三行：先确保 SDA 和 SCL 都是高（空闲态），然后<b>在 SCL 高的时候把 SDA 拉低</b> —— 这就是"起始信号"的全部含义。
+  STOP 反过来：先把 SCL 拉低（允许 SDA 变化），再拉高 SCL，最后放手让 SDA 被上拉电阻拉高。</p>
+
+  <h3 id="sec4">6.2 写一个字节：MSB 先行 + 读 ACK</h3>
+  <div class="code" data-src="s-write" data-title="i2c_soft.c · SI2C_Write()  第 59–76 行"></div>
+  <p class="small">循环里做三件事：<b>放数据 → 拉高 SCL（从机此刻采样）→ 拉低 SCL</b>。
+  注意顺序：数据是在 SCL <b>低</b> 的时候变的，SCL 高的时候保持不动 —— 这样从机才采得到稳定值。</p>
+  <p class="small">第 70~73 行是精华：发完 8 位后，主机必须<b>先放手</b>（<code>SDA_H</code>），再打第 9 个时钟，
+  然后读 <code>SDA_IN</code>。读到低电平说明从机把线拉低了，即 ACK。代码里写成 <code>ack = !SDA_IN(b)</code> ——
+  取反是因为"读到低"才代表成功，这样返回值 1 = 成功，符合直觉。</p>
+
+  <h3 id="sec5">6.3 读一个字节</h3>
+  <div class="code" data-src="s-read" data-title="i2c_soft.c · SI2C_Read()  第 78–96 行"></div>
+  <p class="small">读的时候角色互换：数据由从机放，主机在 SCL 高的时候采样。最后一个字节主机要回 <b>NACK</b>（不拉低），
+  告诉从机"我不要了"，否则从机会继续发下一个字节。</p>
+
+  <h3 id="sec6">6.4 命令与推页</h3>
+  <div class="code" data-src="s-cmd" data-title="oled.c · Cmd() / SendPage()  第 20–44 行"></div>
+  <p class="small">每次事务都是同一个套路：<code>START → 地址 → 控制字 → 一堆数据 → STOP</code>。
+  <code>SendPage</code> 多一步：先用命令把光标定位到第 p 页的第 0 列（0xB0+p / 0x00 / 0x10），再连续写 128 个字节 ——
+  因为页寻址模式下，写完一列光标自动 +1，不需要每字节都定位。</p>
+
+  <h3 id="sec7">6.5 显存与像素</h3>
+  <div class="code" data-src="s-pixel" data-title="oled.c · 显存与 OLED_Pixel()  第 14–18、109–114 行"></div>
+  <p class="small"><code>s_fb[8][128]</code> 就是屏幕的镜像，1KB。<b>一个字节 = 垂直的 8 个像素</b>，所以
+  <code>y>>3</code> 找到页、<code>1<<(y&7)</code> 找到页内第几位。这是 SSD1306 的硬件组织方式，不是我们选的。
+  代价是"画水平线"很自然，"画垂直线"要跨 8 个字节 —— 这也是为什么所有绘图函数最后都落到 <code>OLED_Pixel</code>。</p>
+
+  <h3 id="sec8">6.6 写字：ASCII 与汉字共存</h3>
+  <div class="code" data-src="s-str" data-title="oled.c · OLED_Str()  第 162–196 行"></div>
+  <p class="small">字库把汉字编成了 <code>0x01 ~ CN_COUNT</code> 的字符码（见 <code>oledfont_cn.h</code> 的 <code>CN_XX</code> 宏），
+  所以字符串里一个字节 &lt; 128 就是"汉字索引"，否则按 ASCII 查 <code>F8X16</code>。
+  汉字 16×16 占两页，ASCII 8×16 也占两页 —— 统一成"两页高"，排版就简单了。</p>
+
+  <h3 id="sec9">6.7 脏页与分页推送</h3>
+  <div class="code" data-src="s-task" data-title="oled.c · OLED_Task()  第 229–242 行"></div>
+  <p class="small">这个函数被主循环频繁调用，每次最多推一页就 <code>return</code>。8 页轮完刚好 8 个循环周期，
+  每次只花 2~3ms。这就是"把大延迟摊成小延迟"的标准写法。</p>
+
+  <h3 id="sec10">6.8 自动识别接反</h3>
+  <div class="code" data-src="s-det" data-title="oled.c · Detect()  第 46–67 行"></div>
+  <p class="small">外层循环换 SDA/SCL，内层循环换地址 0x78/0x7A，四种组合都试一遍。
+  这套逻辑救过现场：模块插反了、买的屏地址是 0x7A，都能自动活过来。</p>
+
+  <h2 id="write">你自己怎么写</h2>
+  <div class="steps">
+    <li><b>只写 Probe</b> —— 20 行：Init 配置两个脚（SCL 推挽、SDA 开漏）+ Start + 写一个地址 + Stop。
+      串口打印返回值。有 ACK 就说明时序对了 80%。<span class="small muted">这一步不通，后面全不用写。</span></li>
+    <li><b>补 Write</b> —— 加上 8 位循环 + 读 ACK。验证方法：发一个"关显示"命令，屏幕变黑。</li>
+    <li><b>清屏</b> —— 写 <code>OLED_Clear</code> + <code>SendPage</code>，把 1KB 全 0 推下去。屏幕全黑 = 通路完全打通。</li>
+    <li><b>画点</b> —— 实现 <code>OLED_Pixel</code>，先在四个角各画一个点，验证坐标方向对不对（很多屏要翻转 A1/C8）。</li>
+    <li><b>画字符</b> —— 拿 8×16 点阵表实现 ASCII，先只显示 "OK"。</li>
+    <li><b>加汉字</b> —— 用取模软件生成 16×16 点阵，加到索引表里，显示队名。</li>
+    <li><b>改成脏页</b> —— 最后才把"画完就发"改成"画完标脏、Task 分页发"。<span class="small muted">先能显示，再谈效率。</span></li>
+  </div>
+
+  <h2 id="ex">填空练习</h2>
+  <p>补全 <code>SI2C_Write</code>（提示：数据在 SCL 低时变；发完 8 位要先放手才能读 ACK）：</p>
+  <div class="code" data-src="s-ex" data-title="练习：SI2C_Write() 挖空"></div>
+  <details>
+    <summary>展开参考答案</summary>
+    <div class="code" data-src="s-ex-ans" data-title="i2c_soft.c · SI2C_Write()  第 59–76 行（原文）"></div>
+    <p class="small muted">三个空：<code>0x80</code>（取最高位）、<code>SCL_H(b); Dly(b->dly);</code>（拉高让从机采样）、
+    <code>ack = !SDA_IN(b)</code>（读到低电平才是 ACK）。</p>
+  </details>
+
+  <h2 id="verify">怎么验证</h2>
+  <ul class="checks">
+    <li><input type="checkbox" id="v1"><label for="v1">上电屏幕出现队名，没有雪花或只亮一半</label></li>
+    <li><input type="checkbox" id="v2"><label for="v2">把 OLED 的 SDA/SCL 对调，重新上电仍能显示（Detect 生效）</label></li>
+    <li><input type="checkbox" id="v3"><label for="v3">拔掉 OLED，串口照常工作、车照常跑，不卡死</label></li>
+    <li><input type="checkbox" id="v4"><label for="v4">界面刷新时 <code>TEL:1</code> 的帧间隔没有明显变长（说明分页推送生效）</label></li>
+    <li><input type="checkbox" id="v5"><label for="v5">屏幕四周不偏移、不重影（1.3 寸 SH1106 需要 <code>OLED_COL_OFFSET=2</code>）</label></li>
+  </ul>
+
+  <h2 id="pit">踩过的坑</h2>
+  <div class="table-wrap">
+  <table>
+    <tr><th>现象</th><th>原因</th><th>对策</th></tr>
+    <tr><td>屏幕完全不亮</td><td>没发 0x8D/0x14 开电荷泵</td><td>初始化序列里必须有电荷泵命令</td></tr>
+    <tr><td>能显示但只亮上半屏</td><td>0xA8 设成了 0x1F 之类</td><td>0xA8 必须 0x3F（64 行）</td></tr>
+    <tr><td>读不到 ACK</td><td>SDA 配成推挽，或上拉没接</td><td>SDA 开漏；模块 4.7k 上拉</td></tr>
+    <tr><td>偶尔整屏花掉</td><td>推页时被打断（控制周期抢了时间）</td><td>一次只推一页 + 脏页标记</td></tr>
+    <tr><td>内容上下颠倒</td><td>0xC0/0xC8 选错</td><td>改成 0xC8（或 0xC0）</td></tr>
+    <tr><td>内容左右偏移 2 像素</td><td>1.3 寸是 SH1106 不是 SSD1306</td><td><code>OLED_COL_OFFSET=2</code></td></tr>
+    <tr><td>插上 OLED 后陀螺仪数据乱</td><td>两组软件 I2C 共用同一个静态 <code>SI2C_t</code></td><td>每组一个独立实例</td></tr>
+    <tr><td>程序卡在初始化</td><td>写了 while 等 ACK</td><td>改成固定重试次数</td></tr>
+  </table>
+  </div>
+
+  <div class="card flat">
+    <h3 style="margin-top:0" id="sec11">下一步</h3>
+    <p class="small">同样是软件 I2C，下一个器件是 <a href="m-imu.html">MPU6050 陀螺仪</a> —— 它用同一份位操作代码，但时序要求和寄存器配置完全不同。
+    想先看屏幕显示什么，去 <a href="m-ui.html">界面 / LED / 按键</a>。</p>
+  </div>
+
+</div>
+</main>
+
+<script type="text/plain" id="s-init">
+void SI2C_Init(SI2C_t *b)
+{
+    GPIO_InitTypeDef g = {0};
+    uint8_t i;
+
+    g.GPIO_Speed = GPIO_Speed_50MHz;
+    g.GPIO_Mode  = GPIO_Mode_Out_PP;
+    g.GPIO_Pin   = b->scl;
+    GPIO_Init(b->port, &g);
+    g.GPIO_Mode  = GPIO_Mode_Out_OD;
+    g.GPIO_Pin   = b->sda;
+    GPIO_Init(b->port, &g);
+
+    SDA_H(b);
+    SCL_H(b);
+    /* 总线解锁: 从机卡在读状态时, 打 9 个时钟让它把 SDA 放开 */
+    for (i = 0; i < 9; i++)
+    {
+        SCL_L(b); Dly(b->dly);
+        SCL_H(b); Dly(b->dly);
+    }
+    SI2C_Stop(b);
+}
+</script>
+
+<script type="text/plain" id="s-startstop">
+void SI2C_Start(SI2C_t *b)
+{
+    SDA_H(b); SCL_H(b); Dly(b->dly);
+    SDA_L(b); Dly(b->dly);
+    SCL_L(b); Dly(b->dly);
+}
+
+void SI2C_Stop(SI2C_t *b)
+{
+    SCL_L(b); SDA_L(b); Dly(b->dly);
+    SCL_H(b); Dly(b->dly);
+    SDA_H(b); Dly(b->dly);
+}
+</script>
+
+<script type="text/plain" id="s-write">
+uint8_t SI2C_Write(SI2C_t *b, uint8_t byte)
+{
+    uint8_t i, ack;
+    for (i = 0; i < 8; i++)
+    {
+        if (byte & 0x80) SDA_H(b); else SDA_L(b);
+        byte <<= 1;
+        Dly(b->dly);
+        SCL_H(b); Dly(b->dly);
+        SCL_L(b);
+    }
+    SDA_H(b);                    /* 释放 SDA, 让从机拉低应答 */
+    Dly(b->dly);
+    SCL_H(b); Dly(b->dly);
+    ack = !SDA_IN(b);
+    SCL_L(b); Dly(b->dly);
+    return ack;
+}
+</script>
+
+<script type="text/plain" id="s-read">
+uint8_t SI2C_Read(SI2C_t *b, uint8_t ack)
+{
+    uint8_t i, v = 0;
+    SDA_H(b);
+    for (i = 0; i < 8; i++)
+    {
+        Dly(b->dly);
+        SCL_H(b); Dly(b->dly);
+        v = (uint8_t)((v << 1) | (SDA_IN(b) ? 1 : 0));
+        SCL_L(b);
+    }
+    if (ack) SDA_L(b); else SDA_H(b);
+    Dly(b->dly);
+    SCL_H(b); Dly(b->dly);
+    SCL_L(b);
+    SDA_H(b);
+    Dly(b->dly);
+    return v;
+}
+</script>
+
+<script type="text/plain" id="s-cmd">
+static void Cmd(const uint8_t *c, uint8_t n)
+{
+    uint8_t i;
+    SI2C_Start(&s_bus);
+    SI2C_Write(&s_bus, s_addr);
+    SI2C_Write(&s_bus, 0x00);               /* 后面全是命令 */
+    for (i = 0; i < n; i++) SI2C_Write(&s_bus, c[i]);
+    SI2C_Stop(&s_bus);
+}
+
+static void SendPage(uint8_t p)
+{
+    uint8_t i;
+    uint8_t c[3];
+    c[0] = (uint8_t)(0xB0 + p);
+    c[1] = (uint8_t)(0x00 | (OLED_COL_OFFSET & 0x0F));
+    c[2] = (uint8_t)(0x10 | (OLED_COL_OFFSET >> 4));
+    Cmd(c, 3);
+
+    SI2C_Start(&s_bus);
+    SI2C_Write(&s_bus, s_addr);
+    SI2C_Write(&s_bus, 0x40);               /* 后面全是数据 */
+    for (i = 0; i < 128; i++) SI2C_Write(&s_bus, s_fb[p][i]);
+    SI2C_Stop(&s_bus);
+}
+</script>
+
+<script type="text/plain" id="s-pixel">
+static uint8_t s_fb[8][128];
+static uint8_t s_dirty = 0;         /* bit i = 第 i 页需要刷 */
+
+void OLED_Pixel(int16_t x, int16_t y, uint8_t on)
+{
+    if (x < 0 || x > 127 || y < 0 || y > 63) return;
+    if (on) s_fb[y >> 3][x] |=  (uint8_t)(1 << (y & 7));
+    else    s_fb[y >> 3][x] &= (uint8_t)~(1 << (y & 7));
+}
+</script>
+
+<script type="text/plain" id="s-str">
+/* 返回写完后的 x */
+uint8_t OLED_Str(uint8_t x, uint8_t page, const char *s)
+{
+    uint8_t i;
+    if (page > 6) return x;
+    while (*s)
+    {
+        uint8_t c = (uint8_t)*s++;
+        if (c >= 1 && c <= CN_COUNT)                /* 汉字 16x16 */
+        {
+            const uint8_t *g = CN_FONT[c - 1];
+            if (x > 112) break;
+            for (i = 0; i < 16; i++)
+            {
+                s_fb[page][x + i]     = g[i];
+                s_fb[page + 1][x + i] = g[16 + i];
+            }
+            x += 16;
+        }
+        else                                        /* ASCII 8x16 */
+        {
+            const uint8_t *g;
+            if (c < 0x20 || c > 0x7E) c = '?';
+            if (x > 120) break;
+            g = &F8X16[(c - 0x20) * 16];
+            for (i = 0; i < 8; i++)
+            {
+                s_fb[page][x + i]     = g[i];
+                s_fb[page + 1][x + i] = g[8 + i];
+            }
+            x += 8;
+        }
+    }
+    return x;
+}
+</script>
+
+<script type="text/plain" id="s-task">
+void OLED_Task(void)
+{
+    uint8_t p;
+    if (!s_dirty) return;
+    for (p = 0; p < 8; p++)
+    {
+        if (s_dirty & (1 << p))
+        {
+            SendPage(p);
+            s_dirty &= (uint8_t)~(1 << p);
+            return;                                 /* 一次只推一页 */
+        }
+    }
+}
+</script>
+
+<script type="text/plain" id="s-det">
+/* 依次试: 默认接法 / SCL-SDA 互换, 地址 0x78 / 0x7A */
+static uint8_t Detect(void)
+{
+    uint8_t swap, a;
+    for (swap = 0; swap < 2; swap++)
+    {
+        s_bus.scl = swap ? PIN_OLED_B : PIN_OLED_A;
+        s_bus.sda = swap ? PIN_OLED_A : PIN_OLED_B;
+        SI2C_Init(&s_bus);
+        for (a = 0; a < 2; a++)
+        {
+            uint8_t addr = a ? 0x7A : 0x78;
+            if (SI2C_Probe(&s_bus, addr)) { s_addr = addr; return 1; }
+        }
+    }
+    /* 都没应答: 回到默认接法 (照样发, 万一模块没有上拉也许能亮) */
+    s_bus.scl = PIN_OLED_A;
+    s_bus.sda = PIN_OLED_B;
+    SI2C_Init(&s_bus);
+    s_addr = OLED_ADDR;
+    return 0;
+}
+</script>
+
+<script type="text/plain" id="s-ex">
+uint8_t SI2C_Write(SI2C_t *b, uint8_t byte)
+{
+    uint8_t i, ack;
+    for (i = 0; i < 8; i++)
+    {
+        if (byte & ____) SDA_H(b); else SDA_L(b);   /* 取最高位 */
+        byte <<= 1;
+        Dly(b->dly);
+        __________________________                  /* 拉高 SCL, 让从机采样 */
+        SCL_L(b);
+    }
+    SDA_H(b);                    /* 释放 SDA, 让从机拉低应答 */
+    Dly(b->dly);
+    SCL_H(b); Dly(b->dly);
+    ack = ____________;          /* 读到低电平才算 ACK */
+    SCL_L(b); Dly(b->dly);
+    return ack;
+}
+</script>
+
+<script type="text/plain" id="s-ex-ans">
+uint8_t SI2C_Write(SI2C_t *b, uint8_t byte)
+{
+    uint8_t i, ack;
+    for (i = 0; i < 8; i++)
+    {
+        if (byte & 0x80) SDA_H(b); else SDA_L(b);
+        byte <<= 1;
+        Dly(b->dly);
+        SCL_H(b); Dly(b->dly);
+        SCL_L(b);
+    }
+    SDA_H(b);                    /* 释放 SDA, 让从机拉低应答 */
+    Dly(b->dly);
+    SCL_H(b); Dly(b->dly);
+    ack = !SDA_IN(b);
+    SCL_L(b); Dly(b->dly);
+    return ack;
+}
+</script>
+
+<script src="assets/app.js"></script>
+<script>
+(function () {
+  /* ---------------- I2C 逐位时序 ---------------- */
+  /* 每一拍 = 一个时钟周期，拆成 4 个采样：低、升、高、降 */
+  function bit(b) { return { scl: [0, 0, 1, 1], sda: [b, b, b, b] }; }
+
+  var ADDR = 0x78, REG = 0x00, DATA = 0xB0;
+  var seq = [];
+
+  seq.push({ scl: [1, 1, 1, 1], sda: [1, 1, 0, 0], label: "START",
+             note: "START：SCL 保持高电平，SDA 由高变低。这一下就是\"我要开始说话了\"。" });
+
+  function pushByte(v, name) {
+    var i;
+    for (i = 7; i >= 0; i--) {
+      var b = (v >> i) & 1;
+      seq.push({ scl: [0, 0, 1, 1], sda: [b, b, b, b],
+                 label: name + " b" + i,
+                 note: name + " 第 " + (7 - i) + " 位 = " + b +
+                       "（MSB 先行）。数据在 SCL 低电平时放好，SCL 拉高时从机采样。" });
+    }
+    seq.push({ scl: [0, 0, 1, 1], sda: [1, 1, 0, 0], label: "ACK",
+               note: "第 9 个时钟：主机先放手（SDA 变高），从机把它拉低 = 应答。代码里 ack = !SDA_IN(b)。" });
+  }
+
+  pushByte(ADDR, "地址 0x78");
+  pushByte(REG, "控制字 0x00");
+  pushByte(DATA, "命令 0xB0");
+
+  seq.push({ scl: [0, 1, 1, 1], sda: [0, 0, 0, 1], label: "STOP",
+             note: "STOP：先把 SCL 拉低，再拉高 SCL，最后放手让 SDA 被上拉电阻拉高。总线回到空闲。" });
+
+  var cur = -1, timer = null;
+  var cv = document.getElementById("waveCv"), ctx = cv.getContext("2d");
+
+  function geom() {
+    var padL = 46, padR = 20;
+    var W = cv.clientWidth;
+    var slotW = Math.max(16, Math.min(34, (W - padL - padR) / seq.length));
+    return { padL: padL, W: W, slotW: slotW, sub: slotW / 4 };
+  }
+
+  function draw() {
+    var dpr = window.devicePixelRatio || 1;
+    var H = +cv.getAttribute("data-h") || 330;
+    var W = cv.clientWidth;
+    cv.width = W * dpr; cv.height = H * dpr; cv.style.height = H + "px";
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+
+    var g = geom(), padL = g.padL, slotW = g.slotW, sub = g.sub;
+    var ySCL = 84, ySDA = 176, amp = 46;
+
+    ctx.font = "10px Consolas,monospace";
+
+    /* 当前拍高亮 */
+    if (cur >= 0 && cur < seq.length) {
+      ctx.fillStyle = "rgba(56,189,248,.10)";
+      ctx.fillRect(padL + cur * slotW, 26, slotW, 196);
+      ctx.strokeStyle = "rgba(56,189,248,.55)";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(padL + cur * slotW, 26, slotW, 196);
+    }
+
+    /* 波形 */
+    function wave(yBase, arr) {
+      var x = padL, y = yBase - arr[0] * amp;
+      ctx.beginPath(); ctx.moveTo(x, y);
+      for (var i = 0; i < arr.length; i++) {
+        var lv = arr[i];
+        var yy = yBase - lv * amp;
+        var x0 = padL + i * sub, x1 = padL + (i + 1) * sub;
+        ctx.lineTo(x0, yy);
+        ctx.lineTo(x1, yy);
+      }
+      ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 2; ctx.lineJoin = "miter";
+      ctx.stroke();
+    }
+
+    var sclAll = [], sdaAll = [];
+    seq.forEach(function (s) { sclAll = sclAll.concat(s.scl); sdaAll = sdaAll.concat(s.sda); });
+
+    /* 网格 */
+    ctx.strokeStyle = "rgba(47,61,85,.5)";
+    ctx.lineWidth = 1;
+    for (var i = 0; i <= seq.length; i++) {
+      var x = padL + i * slotW;
+      ctx.beginPath(); ctx.moveTo(x, 26); ctx.lineTo(x, 232); ctx.stroke();
+    }
+
+    wave(ySCL, sclAll);
+    wave(ySDA, sdaAll);
+
+    /* 轴标签 */
+    ctx.fillStyle = "#9fb0c8"; ctx.textAlign = "right"; ctx.textBaseline = "middle";
+    ctx.font = "11px Consolas,monospace";
+    ctx.fillText("SCL", padL - 8, ySCL - amp / 2);
+    ctx.fillText("SDA", padL - 8, ySDA - amp / 2);
+
+    /* 每拍标签 */
+    ctx.textAlign = "center"; ctx.font = "9px Consolas,monospace";
+    seq.forEach(function (s, i) {
+      var cx = padL + i * slotW + slotW / 2;
+      ctx.save();
+      ctx.translate(cx, 244);
+      ctx.rotate(-Math.PI / 3);
+      ctx.fillStyle = s.label === "START" || s.label === "STOP" ? "#fbbf24"
+                    : (s.label === "ACK" ? "#34d399" : "#6c7f9a");
+      ctx.textAlign = "left"; ctx.textBaseline = "middle";
+      ctx.fillText(s.label, 0, 0);
+      ctx.restore();
+    });
+
+    var note = document.getElementById("wNote");
+    if (cur < 0) {
+      note.textContent = "共 " + seq.length + " 个时钟。点「下一步」从 START 开始逐拍推进。";
+    } else {
+      note.innerHTML = "<b>第 " + (cur + 1) + " / " + seq.length + " 拍 · " + seq[cur].label + "</b><br>" + seq[cur].note;
+    }
+  }
+
+  document.getElementById("wNext").onclick = function () {
+    cur = (cur + 1) % seq.length; draw();
+  };
+  document.getElementById("wReset").onclick = function () {
+    cur = -1; if (timer) { clearInterval(timer); timer = null; document.getElementById("wPlay").textContent = "播放"; }
+    draw();
+  };
+  document.getElementById("wPlay").onclick = function (e) {
+    if (timer) { clearInterval(timer); timer = null; e.target.textContent = "播放"; return; }
+    e.target.textContent = "暂停";
+    timer = setInterval(function () {
+      cur = cur + 1;
+      if (cur >= seq.length) { cur = seq.length - 1; clearInterval(timer); timer = null; e.target.textContent = "播放"; }
+      draw();
+    }, 420);
+  };
+  draw();
+  var ro = window.ResizeObserver ? new ResizeObserver(draw) : null;
+  if (ro) ro.observe(cv); else window.addEventListener("resize", draw);
+})();
+</script>
+</body>
+</html>

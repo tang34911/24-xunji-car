@@ -1,0 +1,1585 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 6 · 蓝牙命令行与 Flash 参数 · 循迹小车拆解</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="m-uart-params">
+<div id="sidebar"></div>
+<button id="mobileBtn">☰</button>
+<div id="toc"></div>
+
+<main id="main">
+<div class="wrap">
+
+  <div class="topbar">
+    <div class="crumb">模块 06 / 10 · <b>调试与配置</b></div>
+    <div class="spacer"></div>
+    <span class="pill">bt.c</span><span class="pill">shell.c</span><span class="pill">params.c</span><span class="pill gray">USART2</span>
+  </div>
+
+  <h1>蓝牙命令行与 Flash 参数</h1>
+  <p class="muted">车跑起来以后，你要改参数、看曲线、存现场调好的值 —— 这一页是车上唯一的"后门"，也是最容易被写崩的一层：它不是控制环，但写错了会把控制环拖死。</p>
+
+  <div class="card">
+    <h2 id="role" style="margin-top:0">1. 它到底要解决什么</h2>
+    <p>比赛现场，车在赛道上跑，你发现它过 B 点偏了 20mm。这时候不可能把车拆下来插下载器重烧一遍。
+      你需要掏出手机，发一行 <code>HKP:4.5</code>，车立刻按新参数跑；跑满意了再发一个 <code>SAVE</code>，明天上电还是这套值。</p>
+    <p>听起来只是"串口收发 + 存个变量"，但在这块板子上它有四道硬约束：</p>
+
+    <div class="table-wrap">
+    <table>
+      <tr><th>这件事</th><th>做不好会怎样</th><th>代码里的对策</th></tr>
+      <tr><td>收命令</td><td>主循环去死等一个字节，10ms 的控制节拍直接停摆，车按上一次 PWM 冲出去</td><td><code>USART2_IRQHandler</code> 只搬字节进 128 字节环形缓冲，主循环有空才去取</td></tr>
+      <tr><td>回数据</td><td>9600 波特率每秒只有约 960 字节，一次把整张参数表塞进去就是截断</td><td>512 字节发送缓冲 + <code>BT_TxFree()</code> 流控 + <code>ListParams()</code> 分批发</td></tr>
+      <tr><td>改参数</td><td>手滑发 <code>PWM:500</code>，电机满占空比堵转，烧 TB6612</td><td>每个参数在表里都有 <code>[min,max]</code>，<code>Params_Set()</code> 先夹再写</td></tr>
+      <tr><td>存参数</td><td>掉电全丢，现场调半小时白干</td><td>最后一页 Flash + magic/version/checksum，<b>不能</b>靠"读出来是 0xFF"判断</td></tr>
+    </table>
+    </div>
+
+    <div class="tip">
+      <b>这一层的设计原则</b>
+      它是<b>旁路</b>，不是主路：任何情况下都不能让控制环等它。所以收是中断搬字节、发是中断慢慢吐、
+      发不动就<b>丢帧</b>（<code>BT_TxFree()</code> 不够就跳过这一帧），绝不 <code>while(!TXE)</code> 死等。
+    </div>
+  </div>
+
+  <h2 id="how">2. 原理：一条命令的旅程</h2>
+
+  <h3 id="sec1">2.1 从手机到 Flash，中间有 7 个站点</h3>
+  <div class="flow">
+    <span class="b">手机 APP</span><i>→</i>
+    <span class="b">蓝牙模块</span><i>→</i>
+    <span class="b">PA3 / RXNE</span><i>→</i>
+    <span class="b">s_rx[128]</span><i>→</i>
+    <span class="b">Shell_Task 攒行</span><i>→</i>
+    <span class="b">Exec() 拆名字:值</span><i>→</i>
+    <span class="b">参数表 / 命令分支</span><i>→</i>
+    <span class="b">g_par</span><i>→</i>
+    <span class="b">SAVE → 0x0800F000</span>
+  </div>
+  <p>这条链上每一站都只做一件小事，而且<b>只有中断里那一段是"必须快"的</b>。剩下的全在主循环的空闲分支里跑
+    （<code>main.c</code> 的 <code>else</code> 分支：<code>Shell_Task(); UI_Task();</code>），慢一点没人管，慢到卡住就会被心跳保护断电。</p>
+
+  <h3 id="sec2">2.2 9600 8N1 到底有多快</h3>
+  <p>8N1 的意思是：1 位起始 + 8 位数据 + 1 位停止 = <b>每字节 10 位</b>。9600 波特率下：</p>
+  <div class="out" style="margin:12px 0">
+960 字节/秒 = 9600 / 10
+每个字节占 1.04 ms
+
+也就是说: 你发 30 个字符的命令, 空中要占 31 ms ——
+这期间控制环跑了 3 拍, 但主循环一点都没被占住 (中断只偷了 30 次, 每次几微秒)。
+</div>
+  <p>关键区别在这里：<b>占"空中时间"不等于占"CPU 时间"</b>。真正的坑是把这两件事搞混 ——
+    一旦用"死等发送完成"的方式写，空中时间就变成了 CPU 时间，控制环立刻崩。</p>
+
+  <h3 id="sec3">2.3 环形缓冲：两个下标就够</h3>
+  <p>收和发各一个环：<code>s_rx[128]</code>、<code>s_tx[512]</code>。每个环只有两个下标 <code>head</code> 和 <code>tail</code>：</p>
+
+  <div class="table-wrap">
+  <table>
+    <tr><th>状态</th><th>判断</th><th>谁在写</th></tr>
+    <tr><td>空</td><td><code>head == tail</code></td><td>—</td></tr>
+    <tr><td>满</td><td>写入前先算 <code>nh = (head+1)%N</code>，若 <code>nh == tail</code> 就是满</td><td>写方</td></tr>
+    <tr><td>已用</td><td><code>used = (head + N - tail) % N</code></td><td>—</td></tr>
+    <tr><td>还能塞</td><td><code>free = N - 1 - used</code></td><td>—</td></tr>
+  </table>
+  </div>
+
+  <div class="note">
+    <b>为什么"少用一个格子"</b>
+    如果允许 head 追上 tail，那就分不清"空"和"满"了（两个下标一样）。所以故意留一格不用，
+    <code>head+1 == tail</code> 当满处理。代价是 128 字节的环只能装 127 字节 —— 这个代价比为多一个标志位、
+    或者为"满/空"再多一次判断便宜得多。
+  </div>
+
+  <p>至于为什么<b>不用互斥锁</b>：这是一个标准的<b>单生产者单消费者</b>（SPSC）队列。</p>
+  <ul>
+    <li>RX 环：中断只写 <code>s_rx_h</code>，主循环只写 <code>s_rx_t</code> —— 一个变量永远只有一个写者。</li>
+    <li>TX 环：主循环（<code>BT_PutChar</code>）只写 <code>s_tx_h</code>，中断（TXE）只写 <code>s_tx_t</code>。</li>
+  </ul>
+  <p>只要"每个下标只有一个写者"，就不需要锁：另一边读到的要么是旧值，要么是新值，两种都是合法的。
+    所以这里连 <code>__disable_irq()</code> 都不用 —— 关了中断，编码器计数和 PWM 更新就会丢，那才是真的伤。</p>
+
+  <div class="warn">
+    <b>下标为什么是 uint16_t 而不是 uint8_t</b>
+    RV32 上 16 位和 32 位的 load/store 都是单条指令、原子的；而 8 位下标在 <code>(h+1)%N</code> 里也要提升成
+    int 再算，并没省时间。更重要的是：如果哪天把缓冲改成 256 字节，8 位下标会直接溢出回绕出 bug。
+  </div>
+
+  <h3 id="sec4">2.4 中断里只做一件事：搬字节</h3>
+  <p>USART2 中断里有三个分支，全都短得不能再短：RXNE 读一个字节塞进环、TXE 从环里取一个字节发出去、
+    ORE 溢出就读一次 DATAR 清掉。没有字符串比较、没有浮点解析、没有 Flash 写入。</p>
+  <p>反过来做（在中断里直接解析命令）会怎样：解析一行要 <code>strcmp</code> 十几次、可能要写 Flash 20ms，
+    这期间编码器中断进不来 —— 计数丢了，速度环就疯了。<b>中断是"搬运工"，不是"工人"。</b></p>
+
+  <h3 id="sec5">2.5 参数表：用"指向字段的指针"代替 switch</h3>
+  <p>最直觉的写法是这样：</p>
+  <div class="code" data-lang="text" data-src="s-bad" data-title="反面教材 · 每加一个参数要改三处"></div>
+  <p>本项目用的是表驱动：每个参数一行，<code>{ "名字", &字段, min, max, "说明" }</code>。
+    加一个参数只改这张表的一行，解析代码、<code>GET</code> 打印、<code>SAVE</code> 保存、<code>Sanitize</code> 兜底<b>全都自动跟着走</b>。</p>
+
+  <h3 id="sec6">2.6 Flash 里的参数长什么样</h3>
+  <p><code>Params_t</code> 是<b>一个</b>结构体，整块写进最后一页 Flash（<code>0x0800F000</code>）。字段顺序就是字节顺序，
+    末尾 4 字节是校验和（不算进校验范围，否则鸡生蛋）。</p>
+
+  <div class="table-wrap">
+  <table>
+    <tr><th>偏移</th><th>字段</th><th>类型</th><th>字节</th><th>说明</th></tr>
+    <tr><td>0</td><td><code>magic</code></td><td>uint32</td><td>4</td><td><code>0x58484431</code>（"XHD1"，嘻哈队）</td></tr>
+    <tr><td>4</td><td><code>version</code></td><td>uint32</td><td>4</td><td>当前 8</td></tr>
+    <tr><td>8</td><td>27 个 float</td><td>float</td><td>108</td><td>速度 / PID / 保护 / 机械 / 赛道</td></tr>
+    <tr><td>116</td><td><code>white[8] black[8]</code></td><td>uint16</td><td>32</td><td>8 路灰度的白/黑校准值（ADC 码 0~4095）</td></tr>
+    <tr><td>148</td><td><code>guide trim1 trim2 trim_lap</code></td><td>float</td><td>16</td><td>v6 才加的，<b>放在末尾</b>所以旧结构能直接迁移</td></tr>
+    <tr><td>164</td><td><code>sum</code></td><td>uint32</td><td>4</td><td>FNV 风格滚动哈希，覆盖前 164 字节</td></tr>
+    <tr><td colspan="3">合计</td><td><b>168</b></td><td>= 42 个 32 位字，只占 4KB 页的 4.1%</td></tr>
+  </table>
+  </div>
+
+  <div class="warn">
+    <b>这块 Flash 最关键的一条：CH32V203 擦除后读出来不是 0xFF</b>
+    很多 MCU 的教程都教你"读出来全是 0xFF 就是空片"。在 CH32V203 上这一招会把你坑死：本项目实测擦除后的 Code Flash
+    读回是 <code>0xE339</code> 这种花样值，不是 <code>0xFFFFFFFF</code>。所以判有效只能靠
+    <b>magic + version + checksum 三个都对上</b>，任何一个不对就当没存过，走默认值。
+  </div>
+
+  <h3 id="sec7">2.7 版本迁移：为什么要"升版本"而不是"格式不对就重置"</h3>
+  <p>改结构的时候（比如 v6 加了 <code>guide/trim1/trim2/trim_lap</code>），老 Flash 里的数据格式就不对了。
+    最省事的做法是"版本不对就恢复默认"——但现场那套 PID 是你花半小时调出来的，场地尺寸和灰度校准才是能重测的东西。</p>
+  <p>所以策略是分两类：<b>能留的留（调参值），该换的换（场地参数 / 灰度校准）</b>。</p>
+
+  <div class="table-wrap">
+  <table>
+    <tr><th>读到</th><th>怎么处理</th><th>为什么</th><th>返回码</th></tr>
+    <tr><td>v5</td><td>只拷前 <code>PAR_V5_SIZE</code> 字节（末尾 4 个 float 还不存在），新字段填默认，灰度恢复实测值</td><td>结构短了一截，不能整块 <code>memcpy</code></td><td>3</td></tr>
+    <tr><td>v6</td><td>整块拷过来，只把灰度校准换成实测值</td><td>v6 的校准是在旧场地做的，作废</td><td>3</td></tr>
+    <tr><td>v7</td><td>整块拷过来，<code>field_r</code> 换成 360（22:25 题 3 通过时的值），灰度恢复实测值</td><td>结构一样，纯粹是场地参数变了</td><td>3</td></tr>
+    <tr><td>v8</td><td>直接用</td><td>—</td><td>1</td></tr>
+    <tr><td>magic 不对 / 校验错</td><td>不用，调用方走 <code>Params_Default()</code></td><td>空片或被写坏</td><td>0</td></tr>
+  </table>
+  </div>
+  <p>返回 3 的时候 <code>main.c</code> 的横幅会提示"旧版已迁移……发 SAVE 存成 v8"。这样你下次上电就只迁移一次，不会每次都跑迁移分支。</p>
+
+  <h3 id="sec8">2.8 遥测：三种帧，频率不同、用途不同</h3>
+  <div class="table-wrap">
+  <table>
+    <tr><th>帧</th><th>开启</th><th>频率</th><th>字段</th><th>给谁用</th></tr>
+    <tr><td><code>T:</code></td><td><code>TEL:1</code></td><td>10 Hz（100ms）</td>
+      <td>左实测, 右实测, 左目标, 右目标, 线位置 mm, 航向 °, PWM 左, PWM 右</td>
+      <td>上位机画曲线，肉眼调 PID</td></tr>
+    <tr><td><code>R:</code></td><td><code>TEL:2</code></td><td>8 Hz（125ms）</td>
+      <td>时间ms, 状态, 模式, 段号, 圈, 转向方式, 总里程mm, 航向×100(0.01°), 左右计数, 线位置×10, 压线, 全白, 左右速</td>
+      <td>离线解算弧半径 FR、闭环调参（精度比 T 帧高一个量级）</td></tr>
+    <tr><td><code>S:</code></td><td>一直有</td><td>收到 <code>STAT</code>，或每 5 个 T 帧带一行</td>
+      <td>状态, 模式, 用时ms, 圈, 总圈, 已过点数, 故障码, 速度档%</td>
+      <td>上位机刷新"现在跑到哪了"</td></tr>
+  </table>
+  </div>
+  <p>航向在 R 帧里乘 <code>5729.578</code>（= 180/π × 100），就是为了把弧度换成"0.01 度"的整数 ——
+    <b>串口上一切用整数</b>：<code>BT_PutFloat</code> 比 <code>BT_PutInt</code> 慢得多，而且上位机还要再解析一次小数点。</p>
+
+  <h2 id="pins">3. 引脚与连接</h2>
+  <div class="table-wrap">
+  <table>
+    <tr><th>信号</th><th>主控引脚</th><th>配置</th><th>接到蓝牙模块</th><th>说明</th></tr>
+    <tr><td>USART2_TX</td><td>PA2</td><td><code>AF_PP</code> 复用推挽</td><td>模块 RXD</td><td>板子丝印写"蓝牙 RXD"指的是<b>模块那一端</b>，不是 PA2 是接收</td></tr>
+    <tr><td>USART2_RX</td><td>PA3</td><td><code>IPU</code> 上拉输入</td><td>模块 TXD</td><td>上拉：模块没插时引脚不悬空，不会随机收到 0x00</td></tr>
+    <tr><td>VCC</td><td>5V 或 3V3</td><td>—</td><td>VCC</td><td>HC-05/06 底板带稳压，接 5V；裸模块只能 3.3V</td></tr>
+    <tr><td>GND</td><td>GND</td><td>—</td><td>GND</td><td>必须共地，否则电平没有参考</td></tr>
+    <tr><td>RTS / CTS</td><td>不接</td><td>—</td><td>—</td><td>不用硬件流控，靠软件 <code>BT_TxFree()</code></td></tr>
+  </table>
+  </div>
+  <p class="small muted">PA2/PA3 是 USART2 的默认复用脚，本工程没有做重映射。烧录用的是 USB1（PA11/PA12），
+    和串口互不干扰，所以可以一边烧一边开着串口看打印。</p>
+
+  <div class="note">
+    <b>调试时更推荐 USB-TTL</b>
+    蓝牙模块偶尔会自己断开重连（尤其供电不足时），调 PID 的时候用 CH340 直接接 PA2/PA3 更稳。
+    但注意：<b>别把 USB-TTL 和蓝牙模块同时接在 PA2 上</b>，两个 TX 对顶会互相拉低，谁都发不出去。
+  </div>
+
+  <h2 id="manual">4. 手册依据</h2>
+  <p>CH32V20x 参考手册里，这个模块要翻两章：<b>USART</b> 和 <b>闪存（FLASH）</b>。</p>
+  <div class="table-wrap">
+  <table>
+    <tr><th>手册章节</th><th>用到的寄存器 / 位</th><th>代码里对应</th></tr>
+    <tr><td>USART → 波特率生成</td><td><code>BRR[15:4]</code> 整数分频、<code>BRR[3:0]</code> 小数分频（1/16）</td><td><code>USART_Init(BT_BAUDRATE)</code></td></tr>
+    <tr><td>USART → 控制寄存器 CTLR1</td><td><code>UE</code> 使能、<code>TE/RE</code> 收发、<code>RXNEIE</code>、<code>TXEIE</code></td><td><code>USART_Cmd</code>、<code>USART_ITConfig</code></td></tr>
+    <tr><td>USART → 状态寄存器 STATR</td><td><code>RXNE</code>（收到一字节）、<code>TXE</code>（发送空）、<code>ORE</code>（溢出）</td><td>中断里的三个 <code>GetITStatus</code></td></tr>
+    <tr><td>USART → 数据寄存器 DATAR</td><td>读 <code>DATAR</code> 清 RXNE，写 <code>DATAR</code> 清 TXE</td><td><code>USART_ReceiveData/SendData</code></td></tr>
+    <tr><td>中断与异常 → NVIC</td><td><code>USART2_IRQn</code>，抢占优先级必须和 TIM4 同级或更低</td><td><code>NVIC_Init</code>（抢占 1 / 子 1）</td></tr>
+    <tr><td>复位与时钟 RCC</td><td><code>APB1ENR.USART2EN</code>、<code>APB2ENR.GPIOAEN</code>、<code>CFGR0.PPRE1</code>（PCLK1 = HCLK/2）</td><td><code>RCC_APB1PeriphClockCmd</code></td></tr>
+    <tr><td>GPIO</td><td>复用推挽输出 / 上拉输入</td><td>PA2 = <code>AF_PP</code>，PA3 = <code>IPU</code></td></tr>
+    <tr><td>闪存 FLASH</td><td><code>KEYR</code> 解锁、<code>CTLR.PER/STRT</code> 页擦除、<code>STATR.BSY</code>、字编程</td><td><code>FLASH_Unlock / ErasePage / ProgramWord</code></td></tr>
+  </table>
+  </div>
+  <p class="small muted">注意 RCC 那一行：<code>system_ch32v20x.c</code> 第 560 行把 APB1 设成 <code>PPRE1_DIV2</code>，
+    所以 <b>PCLK1 = 96/2 = 48MHz</b>（源码那行注释还写着 "PCLK1 = HCLK"，是 SDK 抄来的陈旧注释，别信）。串口的波特率就是拿 48MHz 算的。</p>
+
+  <h2 id="calc">5. 关键计算</h2>
+
+  <h3 id="sec9">5.1 BRR：从 48MHz 算出 9600</h3>
+  <p>USART 的分频器是 16 倍过采样：<code>USARTDIV = PCLK1 / (16 × 波特率)</code>，然后拆成整数和小数（小数是 1/16 为单位）。</p>
+  <div class="out" style="margin:12px 0">
+PCLK1 = 48 MHz
+USARTDIV = 48 000 000 / (16 × 9600) = 312.5
+
+BRR[15:4] = 整数部分 312 = 0x138
+BRR[3:0]  = 小数部分 0.5 × 16 = 8
+BRR       = (312 &lt;&lt; 4) | 8 = 0x1388 = 5000
+
+反算: 48 000 000 / (16 × 312.5) = 9600.000  误差 0
+</div>
+  <p>巧合吗？不是。48MHz / 9600 = 5000，整除。所以这块板子上 9600 的误差是 <b>0.000%</b>，
+    连"晶振偏一点"都还有很大余量。这就是为什么用这块板子调蓝牙特别省心。</p>
+
+  <div class="card flat">
+    <h3 style="margin-top:0" id="sec10">动手算 BRR</h3>
+    <div class="ctrl">
+      <div class="row"><label>PCLK1</label><input id="pclk" type="range" min="8" max="96" step="8" value="48"><span class="val" data-for="pclk" data-unit="MHz"></span></div>
+      <div class="row"><label>波特率档</label><input id="bidx" type="range" min="0" max="6" step="1" value="2"></div>
+    </div>
+    <div class="out" id="brrOut"></div>
+  </div>
+
+  <p>误差怎么看：接收端在每个位的<b>中点</b>采样，一帧 10 位，最后一位的采样点在第 9.5 位处。
+    所以波特率误差 ε 会在帧尾累积成 <b>9.5 × ε</b> 的偏移，只要不超过半个位宽（50%）就还能采对。
+    工程上留足余量：<b>ε 控制在 2% 以内</b>，累积偏移不到 20%。</p>
+
+  <div class="table-wrap">
+  <table>
+    <tr><th>波特率</th><th>USARTDIV</th><th>BRR</th><th>实际波特率</th><th>误差</th><th>结论</th></tr>
+    <tr><td>2400</td><td>1250.0</td><td>0x4E20</td><td>2400.00</td><td>0</td><td>完美</td></tr>
+    <tr><td>9600</td><td>312.5</td><td>0x1388</td><td>9600.00</td><td>0</td><td><b>本项目用的</b></td></tr>
+    <tr><td>19200</td><td>156.25</td><td>0x09C4</td><td>19200.00</td><td>0</td><td>完美，想提速可以直接用</td></tr>
+    <tr><td>38400</td><td>78.125</td><td>0x04E2</td><td>38400.00</td><td>0</td><td>完美</td></tr>
+    <tr><td>57600</td><td>52.083</td><td>0x0341</td><td>57623.0</td><td>−0.039%</td><td>可用</td></tr>
+    <tr><td>115200</td><td>26.042</td><td>0x01A1</td><td>115107.9</td><td>−0.080%</td><td>可用</td></tr>
+  </table>
+  </div>
+
+  <h3 id="sec11">5.2 为什么是 9600，而不是 115200</h3>
+  <ul>
+    <li><b>模块默认就是 9600</b>。HC-05/06、JDY-31、AT-09 出厂都是 9600-8-N-1，改波特率要进 AT 模式发命令，
+      改错了就再也连不上（得靠 USB-TTL 救）。比赛前没人想干这个。</li>
+    <li><b>抗干扰</b>。蓝牙模块和电机驱动在同一块板子上，20kHz PWM 加上电机换向的火花，115200 的位宽只有 8.7µs，
+      一根没拧紧的地线就能让误码率飙升；9600 的位宽 104µs，同样的干扰下稳得多。</li>
+    <li><b>够用</b>。人的操作频率是"发一条命令、看两秒结果"，10Hz 的曲线已经比眼睛快。960 字节/秒对调参绰绰有余。</li>
+    <li><b>误差是 0</b>（见上）。48MHz 下 9600 整除，不用为波特率精度操心。</li>
+  </ul>
+
+  <h3 id="sec12">5.3 9600 的带宽预算：一次 GET 会占满 1 秒</h3>
+  <p>一条 T 帧大约 40 字节，10Hz 就是 400 B/s；再加每 5 帧一次的 S 帧，合计约 460 B/s —— 刚好用掉一半。
+    但 <code>GET</code> 是"一次性列 28 个参数"：</p>
+  <div class="out" style="margin:12px 0">
+一行参数 ≈ 名字(2~5) + ':' + 数字(3~6) + 2 空格 + 说明(中文 3 字节/字) + CRLF ≈ 30~40 字节
+28 行        ≈ 900~1100 字节
+空中时间     ≈ 0.94~1.15 秒      ← 这 1 秒里 TX 缓冲必须一直有货
+
+TX 缓冲 512 字节 = 533 ms 的存量
+一次塞 1000 字节 → 溢出一半 → 手机收到的表格缺行
+</div>
+  <p>所以 <code>ListParams()</code> 不直接打印，只把 <code>s_list = 0</code> 置位；
+    真正发是在 <code>Shell_Task</code> 里一行一行来，每行之前先问一句"缓冲还剩多少"，不够就等下一轮主循环。</p>
+
+  <h3 id="sec13">5.4 为什么门槛是 <code>BT_TxFree() &gt; 80</code></h3>
+  <p>最长的一行参数大约 40 字节（长名字 + 长说明）。留 80 就是<b>两行的余量</b>：即使这一行发到一半的时候
+    中断把缓冲又吐出去一些，也不会出现"算的时候够、写的时候刚好溢出"的边界情况。
+    收尾那句 <code>GET END</code> 只要 20 的余量，因为它很短。</p>
+
+  <h3 id="sec14">5.5 Flash 一页装得下多少份参数</h3>
+  <div class="out" style="margin:12px 0">
+sizeof(Params_t) = 4 + 4 + 27×4 + 32 + 16 + 4 = 168 字节 = 42 个字
+一页 4KB = 4096 字节
+168 / 4096 = 4.1%      ← 写一次只用了 42 个字
+</div>
+  <p>剩下 96% 是空的。以后想做"多套参数存档"，不用加芯片：一页擦除之后可以<b>按顺序往下追加</b>
+    （<code>PAR_ADDR + n*168</code>），读的时候从头扫，挑 checksum 对得上、版本最新的那份；写满了再整页擦一次。
+    Flash 只能把 1 写成 0、不能把 0 写回 1，所以"先擦后写"这条铁律在追加方案里同样成立。</p>
+  <div class="warn">
+    <b>别在循环里 SAVE</b>
+    Code Flash 的擦写寿命是有限的（典型 1 万次量级）。<code>SAVE</code> 是手动命令，
+    不要在控制环里"参数变了就自动存"。按一天调 50 次算，1 万次也够你用大半年。
+  </div>
+
+  <h2 id="code">6. 代码逐段拆</h2>
+
+  <h3 id="sec15">6.1 初始化：两个引脚、9600、只开 RXNE</h3>
+  <div class="code" data-src="s-btinit" data-title="bt.c · BT_Init()  第 19–49 行"></div>
+  <div class="steps">
+    <li><b>先开时钟</b>。<code>GPIOA</code> 在 APB2、<code>USART2</code> 在 APB1 —— 两条不同的时钟使能命令，写错一条就是"寄存器写不进去"。</li>
+    <li><b>PA2 配 <code>AF_PP</code></b>：复用推挽，输出由 USART 外设接管，不是 GPIO 写 1 写 0。</li>
+    <li><b>PA3 配 <code>IPU</code></b>：上拉输入。模块没插时引脚是高电平（空闲态），不会一直触发 RXNE。</li>
+    <li><b>只开 <code>RXNE</code> 中断</b>，<b>不开 <code>TXE</code></b>。TXE 只在"真有东西要发"的时候由 <code>BT_PutChar</code> 打开 ——
+      否则空闲时 TXE 一直为 1，中断会疯狂空转，把 CPU 全吃掉。</li>
+    <li><b>NVIC 抢占优先级 1</b>，和 TIM4 一样：谁也不嵌套谁，避免在串口中断里被 1ms 节拍打断造成时序抖动。</li>
+    <li><b>最后才 <code>USART_Cmd(ENABLE)</code></b>：手册要求 <code>UE=0</code> 时配 BRR，配置完再使能。</li>
+  </div>
+
+  <h3 id="sec16">6.2 中断：三个分支，都只有几行</h3>
+  <div class="code" data-src="s-irq" data-title="bt.c · USART2_IRQHandler()  第 51–76 行"></div>
+  <p>三个细节值得盯住：</p>
+  <ul>
+    <li><b>读 <code>DATAR</code> 的同时清标志</b>。CH32 的 RXNE 是"读数据寄存器自动清"，所以<em>不能</em>先查再读两次。</li>
+    <li><b>TXE 发空了就自己关中断</b>（<code>USART_ITConfig(TXE, DISABLE)</code>）。这是"事件驱动发送"的关键：
+      没有数据时中断彻底静默，等下一次 <code>BT_PutChar</code> 再打开。</li>
+    <li><b>ORE 溢出必须读一次 DATAR</b>。不读的话 ORE 标志永远在，中断会无限重入 —— 现象是"串口一收到乱码就死机"。
+      这是新手最常踩的串口坑之一。</li>
+  </ul>
+
+  <h3 id="sec17">6.3 出队与"还能塞多少"</h3>
+  <div class="code" data-src="s-flow" data-title="bt.c · BT_GetChar / BT_TxFree / BT_PutChar  第 78–100 行"></div>
+  <p><code>BT_TxFree()</code> 是整个发送流控的<b>唯一</b>依据：上层（遥测、GET、GSCAN）都靠它决定"这一帧发不发"。
+    它算的是"还能塞进去多少字节"，注意是 <code>N-1-used</code>，因为要留一格判满。</p>
+
+  <h3 id="sec18">6.4 没有 printf 的格式化</h3>
+  <div class="code" data-src="s-fmt" data-title="bt.c · BT_Puts / BT_PutInt / BT_PutFloat  第 102–141 行"></div>
+  <p><b>为什么不用 <code>printf</code>：</b>一链 <code>printf</code> 会拖进 <code>vsnprintf</code> 和浮点格式化，
+    在 RISC-V 上轻松吃掉 10KB 以上 Flash。这块片子只有 64KB，还要装字库（ASCII 1.5KB + 汉字 0.7KB）和全部控制代码。</p>
+  <p><b>为什么不用 <code>atof</code>：</b>同理，<code>atof</code> 会拉进 <code>strtod</code> 和整套浮点解析。
+    自己写 20 行循环，只认 <code>0-9</code>、<code>.</code>、<code>+</code>、<code>-</code>，够用，而且行为完全可控。</p>
+  <div class="note">
+    <b><code>BT_PutFloat</code> 里两个容易忽略的处理</b>
+    <code>if (!(v == v))</code> 是判 NaN 的经典写法（NaN 不等于自己），输出 "nan" 而不是乱码；
+    <code>v += 0.5f/scale</code> 是手动四舍五入 —— 因为 <code>(int32_t)</code> 是截断，不加这半格 0.049 会变成 0.04。
+  </div>
+
+  <h3 id="sec19">6.5 把字节攒成一行</h3>
+  <div class="code" data-src="s-shelltask" data-title="shell.c · Shell_Task()  第 498–525 行"></div>
+  <p>四个结束符 <code>\r \n ; !</code> 全都当换行，因为不同手机 APP 发的结尾不一样（有的发 <code>\r\n</code>，
+    有的只发 <code>\n</code>，有的发 <code>;</code>）。再加一个 <b>30ms 静默兜底</b>：有的 APP 干脆不发结束符，
+    那就"你说完停一下，我当你说完"。</p>
+  <p><code>LINE_MAX 40</code> 是硬上限，超出的字符直接丢 —— 宁可丢掉半行，也不能让 <code>s_line</code> 溢出。</p>
+
+  <h3 id="sec20">6.6 手写 ParseFloat</h3>
+  <div class="code" data-src="s-parsefloat" data-title="shell.c · ParseFloat()  第 33–54 行"></div>
+  <div class="table-wrap">
+  <table>
+    <tr><th>输入</th><th>结果</th><th>为什么</th></tr>
+    <tr><td><code>"0.05"</code></td><td>成功，0.05</td><td>整数部分一位一位乘 10，小数部分乘 0.1/0.01…</td></tr>
+    <tr><td><code>".5"</code></td><td>成功，0.5</td><td>先遇到 <code>.</code>，直接进小数分支</td></tr>
+    <tr><td><code>"-3"</code></td><td>成功，−3</td><td>符号在进入循环前处理</td></tr>
+    <tr><td><code>"1e3"</code></td><td>成功，<b>1</b></td><td><b>不支持科学计数法</b>：读到 <code>e</code> 就 break，只拿到前面的 1</td></tr>
+    <tr><td><code>"abc"</code></td><td>失败（返回 0）</td><td><code>any</code> 一直是 0，一个数字都没读到</td></tr>
+    <tr><td><code>""</code></td><td>失败</td><td>空串，同上</td></tr>
+  </table>
+  </div>
+  <p>注意 "1e3" 那一行：它不是 bug，是<b>取舍</b>。参数值都是 0.002、360、-15 这种，用不到科学计数法；
+    真要发 1e3，解析出来是 1，会被 <code>[min,max]</code> 夹住，不会静默变成 1000 —— 至少不会"悄悄错"。</p>
+
+  <h3 id="sec21">6.7 拆"名字"和"值"</h3>
+  <div class="code" data-src="s-exec1" data-title="shell.c · Exec() 前半：拆名字和值  第 196–216 行"></div>
+  <p>这段循环在做四件事，全在同一个 <code>for</code> 里完成：</p>
+  <div class="table-wrap">
+  <table>
+    <tr><th>动作</th><th>代码</th><th>为什么这么做</th></tr>
+    <tr><td>认全角冒号</td><td><code>0xEF 0xBC 0x9A</code>（：）/ <code>0xEF 0xBC 0x9D</code>（＝）</td><td>手机中文输入法默认全角，用户根本意识不到自己打的是 3 字节</td></tr>
+    <tr><td>认半角分隔</td><td><code>':', '=', ' '</code></td><td>兼容 <code>LKP:0.03</code> / <code>LKP=0.03</code> / <code>LKP 0.03</code> 三种写法</td></tr>
+    <tr><td>截断</td><td><code>*p = 0; val = p + 1;</code></td><td>直接在原串上打断，名字就是 <code>line</code> 本身，不复制、不占额外内存</td></tr>
+    <tr><td>转大写</td><td><code>if (*p &gt;= 'a' &amp;&amp; *p &lt;= 'z') *p -= 32;</code></td><td>命令行不分大小写，但表里的名字都是大写</td></tr>
+  </table>
+  </div>
+  <div class="warn">
+    <b>全角字符为什么是 <code>val = p + 3</code></b>
+    "：" 在 UTF-8 里是 3 个字节 <code>EF BC 9A</code>，所以跳过它要加 3，不是加 1。加 1 的话值会变成
+    <code>BC 9A ...</code> 开头的乱码，<code>ParseFloat</code> 直接失败 —— 现象是"发全角冒号没反应，也不报错"。
+  </div>
+
+  <div class="card flat">
+    <h3 style="margin-top:0" id="sec22">命令解析演示器</h3>
+    <p class="small muted">下面的 JS 按 <code>Exec()</code> 的同一套规则重写了一遍：拆名字/值、转大写、认全角冒号、
+      <code>M1~M4</code>、别名、参数表夹限幅、<code>Busy()</code> 拦截。改输入框里的文字，看每一步发生了什么。</p>
+    <div class="btnrow">
+      <input id="cmdIn" type="text" value="LKP:0.05" spellcheck="false"
+        style="flex:1;min-width:220px;background:#0a0f17;border:1px solid var(--line2);color:#e6edf7;border-radius:8px;padding:7px 10px;font-family:var(--mono);font-size:13px">
+    </div>
+    <div class="btnrow">
+      <span class="small muted" style="align-self:center">车当前状态</span>
+      <button class="btn primary" id="stIdle">空闲</button>
+      <button class="btn" id="stRun">运行中</button>
+    </div>
+    <div class="out" id="cmdOut"></div>
+    <p class="small muted" style="margin-top:12px">试试这些（点一下自动填进去）：</p>
+    <div class="btnrow">
+      <button class="btn" data-cmd="LKP:0.05">LKP:0.05</button>
+      <button class="btn" data-cmd="GO:3">GO:3</button>
+      <button class="btn" data-cmd="SPD:100">SPD:100</button>
+      <button class="btn" data-cmd="M3">M3</button>
+      <button class="btn" data-cmd="KP:0.04">KP:0.04</button>
+      <button class="btn" data-cmd="DZ:9">DZ:9</button>
+      <button class="btn" data-cmd="PWM:500">PWM:500</button>
+      <button class="btn" data-cmd="TEL:2">TEL:2</button>
+      <button class="btn" data-cmd="GET">GET</button>
+      <button class="btn" data-cmd="SAVE">SAVE</button>
+      <button class="btn" data-cmd="lkp 0.03">lkp 0.03</button>
+      <button class="btn" data-cmd="VS：300">VS：300（全角）</button>
+      <button class="btn" data-cmd="HELLO">HELLO</button>
+    </div>
+  </div>
+
+  <h3 id="sec23">6.8 兼容 M1~M4，和命令分支</h3>
+  <div class="code" data-src="s-exec2" data-title="shell.c · Exec() 兼容写法  第 218–222 行"></div>
+  <p>这一小段让 <code>M3</code> 等价于 <code>MODE:3</code>：名字长度是 2、第一个字符是 M、第二个是 1~4。
+    这是在照顾"以前用平衡车工具留下来的习惯"。改写 <code>name = "MODE"</code> 之后，后面所有分支都不用动。</p>
+  <div class="code" data-src="s-exec3" data-title="shell.c · Exec() 命令分支  第 266–312 行"></div>
+  <p>注意每条命令的第一句几乎都是 <code>if (Busy()) return;</code>。因为这些都是<b>会动电机</b>或者<b>会写 Flash</b> 的命令：
+    车正在跑的时候你发 <code>SAVE</code>，擦页的 20ms 会把控制环卡住；发 <code>M1</code> 会把正在跑的模式换掉。</p>
+  <div class="code" data-src="s-busy" data-title="shell.c · Busy()  第 124–133 行"></div>
+  <p><code>ST_RUN / ST_ARM / ST_CAL / ST_TEST / ST_SPIN</code> 这五个状态都算"忙"。
+    唯独 <code>STOP</code> 不检查 —— 它必须<b>任何时候都能停</b>，这是安全命令的特权。</p>
+
+  <h3 id="sec24">6.9 别名与参数表命中</h3>
+  <div class="code" data-src="s-exec4" data-title="shell.c · Exec() 别名与参数表  第 394–427 行"></div>
+  <p>别名是为了兼容另一套工具的习惯（<code>KP/KD/TKP/TKD/V</code>）。<code>DZ</code> 特殊：它要一次改两个参数，
+    所以单独一个分支，改完把两条都打印出来给你看。</p>
+  <p>命中参数表之后，只有两种情况：<b>带值就改</b>（<code>Params_Set</code> 夹限幅后回显），
+    <b>不带值就只打印当前值</b>。没有第三种 —— 这样你在现场永远可以"先发名字看一眼，再发名字:值改"。</p>
+
+  <h3 id="sec25">6.10 参数表本身</h3>
+  <div class="code" data-src="s-tab" data-title="params.c · s_tab[]  第 31–61 行"></div>
+  <p>28 行，每行 5 个字段。<code>&amp;g_par.v_str</code> 是<b>结构体字段的地址</b>，
+    所以 <code>Params_Set()</code> 里一句 <code>*it-&gt;val = v;</code> 就直接改到全局参数，不需要 switch，也不需要 memcpy。</p>
+  <div class="tip">
+    <b>这张表是"单一事实来源"</b>
+    加一个参数，只要在 <code>params.h</code> 的结构体里加一个 float、在这张表里加一行、在 <code>Params_Default()</code> 里给个初值。
+    <code>GET</code> 会列它、<code>SAVE</code> 会存它、<code>Sanitize</code> 会夹它、蓝牙能改它 —— 一行代码换来四个功能。
+  </div>
+
+  <h3 id="sec26">6.11 Sanitize：所有入口的最后一道闸</h3>
+  <div class="code" data-src="s-sanitize" data-title="params.c · Params_Sanitize()  第 113–133 行"></div>
+  <p>它会在三个时刻被调用：<b>上电读 Flash 之后</b>、<b>保存之前</b>、<b>迁移旧版本之后</b>。
+    为什么不能只靠 <code>Params_Set</code> 的夹限幅？因为 Flash 里的值可能是<b>别的固件版本</b>写的，
+    也可能是擦写过程中掉电写坏的（半截数据）。</p>
+  <p>灰度校准那一段是重点：</p>
+  <div class="table-wrap">
+  <table>
+    <tr><th>坏值</th><th>怎么来的</th><th>判断条件</th></tr>
+    <tr><td><code>white &gt; 4095</code></td><td>12 位 ADC 不可能超过 4095，说明数据被写坏</td><td>第 126 行前半</td></tr>
+    <tr><td><code>black &gt;= white</code></td><td>校准时探头没扫到黑线，白黑都记成白底</td><td>第 126 行中间</td></tr>
+    <tr><td><code>white - black &lt; 50</code></td><td>黑白差太小，这一路基本分辨不出线</td><td>第 127 行</td></tr>
+  </table>
+  </div>
+  <p>一旦命中就用 <code>s_white / s_black</code>（2026-11-06 的实测基线）覆盖。
+    <b>宁可退回实测值，也不能让 8 路灰度用一组胡说八道的阈值去算线位置</b> —— 那会让车在弧上直接冲出去。</p>
+
+  <h3 id="sec27">6.12 分批打印参数表</h3>
+  <div class="code" data-src="s-list" data-title="shell.c · PrintParam() / Help() / ListParams() / ListTask()  第 56–86 行"></div>
+  <p>中间那个 <code>Help()</code> 是 <code>?</code> 命令的回复，顺手夹在这里 —— 它和参数表用的是同一套"分批发"思路，
+    只是它一次发得下，所以不需要 <code>s_list</code>。</p>
+  <p><code>s_list</code> 是"下一个要发的序号"，<code>0xFF</code> 表示"没在发"。每次 <code>Shell_Task</code> 调到 <code>ListTask</code>，
+    只要缓冲还有 80 字节就继续发一行；发完 28 行后等缓冲降到 20 以下再补一句 <code>GET END</code>。</p>
+  <p>还有个隐形好处：<b>发送期间遥测自动让路</b>。<code>Telemetry()</code> 第一句就是
+    <code>if (... || s_list != 0xFF) return;</code> —— 列表没发完，T 帧/R 帧一帧都不发，避免两边抢缓冲把表格冲散。</p>
+
+  <h3 id="sec28">6.13 校验和：FNV 风格的滚动哈希</h3>
+  <div class="code" data-src="s-sum" data-title="params.c · CheckSumLen() / CheckSum()  第 63–72 行"></div>
+  <p>这不是标准的 CRC32，而是一个更便宜的滚动哈希：<code>s = (s ^ w[i]) * 16777619 + i</code>。
+    <code>16777619</code> 是 FNV-1 的质数，<code>+ i</code> 把位置也混进去（否则 <code>[1,2]</code> 和 <code>[2,1]</code> 会撞）。
+    它没有 CRC 的抗突发错误能力那么强，但对"168 字节、写坏了要能发现"这个需求足够了，而且只要一条乘法。</p>
+  <p><code>CheckSum(p)</code> 只算 <code>sizeof(Params_t) - 4</code> 字节 —— <b>不把 sum 字段自己算进去</b>，
+    否则就成了"校验和包含校验和"的死循环。</p>
+
+  <h3 id="sec29">6.14 写 Flash：解锁 → 擦页 → 逐字写 → 上锁 → 回读</h3>
+  <div class="code" data-src="s-save" data-title="params.c · Params_Save()  第 178–202 行"></div>
+  <ol class="steps">
+    <li><b>先 Sanitize 再算 sum</b>。顺序不能反：先把越界值夹回来，再把<b>夹过的</b>内容算校验和，否则存进去的和校验的对不上。</li>
+    <li><b><code>FLASH_Unlock()</code></b>：往 <code>KEYR</code> 依次写 <code>0x45670123</code>、<code>0xCDEF89AB</code>。不解锁的话所有擦写操作都静默失败。</li>
+    <li><b><code>FLASH_ErasePage(PAR_ADDR)</code></b>：整页擦成"1"。这一句大概要几毫秒到几十毫秒，期间 CPU 取指会停 —— 所以要 <code>Busy()</code> 拦住运行中的车。</li>
+    <li><b>逐字 <code>FLASH_ProgramWord</code></b>：42 次，每次 4 字节。用"字编程"而不是"页快写"，是因为它简单、每次都能查返回值。</li>
+    <li><b><code>FLASH_Lock()</code></b>：不管成功失败都要锁回去，防止跑飞的代码误擦程序区。</li>
+    <li><b><code>memcmp</code> 回读比对</b>：Flash 写失败经常<b>不报错</b>（尤其是擦除不彻底时）。回读一遍是唯一可信的验证。</li>
+  </ol>
+
+  <h3 id="sec30">6.15 读 Flash 与版本迁移</h3>
+  <div class="code" data-src="s-load" data-title="params.c · Params_Load()  第 135–176 行"></div>
+  <p>读的顺序是<b>从旧到新</b>逐个试，因为老版本的结构长度和校验范围都不一样：</p>
+  <ul>
+    <li><b>v5</b> 的校验覆盖 <code>PAR_V5_SIZE - 4</code> 字节（结构少了末尾 4 个 float），拷贝也只拷这么多 —— 多拷一个字节都会越界。</li>
+    <li><b>v6/v7</b> 结构相同，直接整块拷，然后<b>只替换</b>该替换的字段。</li>
+    <li>三个分支最后都一样：<code>version = PAR_VERSION</code>、<code>RestoreFieldCalibration()</code>、<code>Params_Sanitize()</code>。</li>
+    <li>不是这三个版本、magic 也不对、或者校验不过 → 返回 0，调用方用默认值。<b>绝不去猜</b>。</li>
+  </ul>
+
+  <h3 id="sec31">6.16 遥测</h3>
+  <div class="code" data-src="s-tel" data-title="shell.c · TelemetryR() / Telemetry()  第 439–489 行"></div>
+  <p>两处细节：</p>
+  <ul>
+    <li><b><code>BT_TxFree() &lt; 110</code> 就整帧跳过</b>（R 帧约 70 字节）。宁可丢一帧，也不能让发送逻辑阻塞控制环 ——
+      曲线断一个点看不出来，车停一拍就出界了。</li>
+    <li><b>T 帧每 5 帧带一次 <code>S:</code></b>。用 <code>static uint8_t n</code> 计数，不需要额外的定时器。</li>
+  </ul>
+
+  <h2 id="diy">7. 你自己怎么写这一层（从空文件开始）</h2>
+  <p>别一上来就抄 500 行的 <code>Exec()</code>。按下面 8 步，每一步都能单独验证。</p>
+
+  <div class="steps">
+    <li><b>先让它能发一个字符</b><br>
+      只写 <code>BT_Init()</code> + 一个 <code>BT_PutChar()</code>，用 <code>while(!(USART2-&gt;STATR &amp; TXE));</code> 死等的方式发 "A"。
+      电脑上能看到 A 就说明波特率、引脚、共地全对了。
+    </li>
+    <li><b>再把死等改成中断</b><br>
+      加 512 字节环 + TXE 中断。验证方法：连发 1000 个字符，不丢、不乱、不卡 —— 这时你会看到"丢字节"（因为环满了），
+      这是<b>对的</b>，说明流控确实在工作。
+    </li>
+    <li><b>加接收环</b><br>
+      开 RXNE 中断往 128 字节环里塞，主循环 <code>BT_GetChar()</code> 取出来原样回显（echo）。
+      手机打字，屏上同步出现，第一步闭环就成了。
+    </li>
+    <li><b>加行缓冲</b><br>
+      <code>s_line[40]</code> + 四个结束符 + 30ms 静默兜底。回显改成"整行回显"，确认一行不会被拆成两半。
+    </li>
+    <li><b>拆名字和值</b><br>
+      先只支持 <code>名字:值</code>，名字转大写。打印 "name=[LKP] val=[0.03]" 看看拆对没有。
+      再补全角冒号、<code>=</code>、空格三种分隔符。
+    </li>
+    <li><b>建参数表</b><br>
+      先放 3 个参数（<code>PWM / VS / LKP</code>）。写 <code>Params_Find</code>、<code>Params_Set</code>，
+      让"命令 → 表 → 改值"跑通。<b>这一步做完，80% 的调试需求已经满足了。</b>
+    </li>
+    <li><b>加 Flash</b><br>
+      实现 <code>Save/Load</code>，先只存这 3 个参数。验证：改值 → SAVE → 断电 → 上电 → 值还在。
+      然后故意把 magic 改错，确认它退回默认值而不是用垃圾数据。
+    </li>
+    <li><b>最后加流控和分批</b><br>
+      遥测帧、<code>GET</code> 分批、<code>BT_TxFree</code> 门槛。判据很简单：<b>开着 TEL:1 发 GET，表格不能缺行</b>。
+    </li>
+  </div>
+
+  <h2 id="ex">8. 练习</h2>
+  <p>先自己填，再展开对答案。这四个空正好是这一层的四条命脉：入队、流控、发送、有效性判断。</p>
+  <div class="code" data-src="s-ex" data-title="练习 · bt_params_ex.c"></div>
+  <details>
+    <summary>展开参考答案</summary>
+    <div class="code" data-src="s-ex-ans" data-title="参考答案"></div>
+  </details>
+
+  <h3 id="sec32">再看三个错例</h3>
+  <div class="table-wrap">
+  <table>
+    <tr><th>错例</th><th>哪里错</th><th>正确做法</th></tr>
+    <tr><td><code>if (*(uint32_t*)PAR_ADDR == 0xFFFFFFFF) Params_Default();</code></td>
+      <td>CH32V203 擦除后不是 0xFF，这个判断永远不成立 → 用垃圾数据去跑</td>
+      <td>magic + version + checksum 三个都对才算有效</td></tr>
+    <tr><td><code>while (BT_TxFree() &lt; 20);  // 等缓冲空出来</code></td>
+      <td>死等会把控制环整个卡住，还会触发 60ms 心跳断电</td>
+      <td>返回 0，让调用方下一轮再来（丢帧不丢拍）</td></tr>
+    <tr><td><code>for (i=0;i&lt;28;i++) PrintParam(...);</code> 直接放在 <code>GET</code> 分支里</td>
+      <td>一次塞 900+ 字节进 512 缓冲，溢出丢尾</td>
+      <td>置 <code>s_list=0</code>，交给 <code>ListTask</code> 一行一行发</td></tr>
+  </table>
+  </div>
+
+  <h2 id="test">9. 怎么验证它真的对了</h2>
+  <ul class="checks">
+    <li><input type="checkbox" id="c1"><label for="c1">上电横幅打印 <code>参数: 默认 (还没 SAVE 过)</code>，不是乱码</label></li>
+    <li><input type="checkbox" id="c2"><label for="c2">发 <code>?</code>，帮助 6 行完整收到，没有缺字、没有卡顿</label></li>
+    <li><input type="checkbox" id="c3"><label for="c3">发 <code>LKP:0.05</code> 回显 <code>OK LKP:0.050</code>；再发 <code>LKP</code> 只回当前值</label></li>
+    <li><input type="checkbox" id="c4"><label for="c4">发 <code>PWM:500</code>，回 <code>OK (已夹到范围内) PWM:95.000</code> —— 被夹住而不是生效</label></li>
+    <li><input type="checkbox" id="c5"><label for="c5">发全角 <code>VS：300</code>（中文输入法打），一样能改</label></li>
+    <li><input type="checkbox" id="c6"><label for="c6">发 <code>lkp:0.04</code> 小写，一样能改</label></li>
+    <li><input type="checkbox" id="c7"><label for="c7">开着 <code>TEL:1</code> 再发 <code>GET</code>：28 行 + <code>GET END</code> 一行不缺（这条最能验证分批发送）</label></li>
+    <li><input type="checkbox" id="c8"><label for="c8">发车运行中发 <code>M1</code> / <code>SAVE</code>，回 <code>ERR 运行中, 先 STOP</code></label></li>
+    <li><input type="checkbox" id="c9"><label for="c9">改 3 个参数 → <code>SAVE</code> → 断电 30 秒 → 上电 → 三个值都还在，横幅显示 <code>Flash</code></label></li>
+    <li><input type="checkbox" id="c10"><label for="c10">每次 <code>SAVE</code> 都回 <code>OK SAVED</code>（回 <code>ERR FLASH</code> 就是写失败，多数是没解锁或页地址不对）</label></li>
+    <li><input type="checkbox" id="c11"><label for="c11">拔掉蓝牙模块再上电，程序照常跑（PA3 上拉生效，不会卡在接收）</label></li>
+  </ul>
+
+  <h2 id="pit">10. 踩过的坑</h2>
+  <div class="table-wrap">
+  <table>
+    <tr><th>现象</th><th>原因</th><th>这段代码怎么解决的</th></tr>
+    <tr><td>发命令毫无反应，也不报错</td><td>手机中文输入法打的是全角冒号（3 字节）</td><td>第 210–212 行认 <code>EF BC 9A</code>，并且 <code>val = p+3</code></td></tr>
+    <tr><td>发一条命令车顿一下</td><td>在中断里做 <code>strcmp</code>/解析</td><td>中断只搬字节，解析全在主循环</td></tr>
+    <tr><td>参数表发到一半就断了</td><td>一次塞进 512 缓冲，溢出丢尾</td><td><code>ListTask</code> 分批 + <code>BT_TxFree&gt;80</code></td></tr>
+    <tr><td>开着曲线时发 GET，表格乱序</td><td>遥测和列表抢同一个发送缓冲</td><td><code>Telemetry()</code> 里 <code>s_list != 0xFF</code> 就整帧跳过</td></tr>
+    <tr><td>烧完固件第一次上电，参数是乱的</td><td>拿"读出来是 0xFF"当空片判据，而 CH32 擦除后是 <code>0xE339</code> 花样</td><td>magic + version + checksum 三重判断</td></tr>
+    <tr><td>改了参数掉电就没了</td><td>只改了 RAM，没发 <code>SAVE</code></td><td><code>SAVE</code> 才写 Flash；横幅会告诉你是从 Flash 读的还是默认值</td></tr>
+    <tr><td>SAVE 回 <code>ERR FLASH</code></td><td>忘了 <code>FLASH_Unlock</code>，或页地址没按页对齐</td><td>先 Unlock 再 Erase，最后 <code>memcmp</code> 回读</td></tr>
+    <tr><td>串口一收到乱码就死机</td><td>ORE 溢出标志没清，中断无限重入</td><td>第 72–75 行：检测到 ORE 就读一次 <code>DATAR</code></td></tr>
+    <tr><td>空闲时 CPU 占用很高</td><td>一开始就开了 TXE 中断，没数据也一直进</td><td>只有 <code>BT_PutChar</code> 写了数据才 <code>ENABLE</code> TXE</td></tr>
+    <tr><td>发 <code>M3</code> 没反应</td><td>只支持 <code>MODE:3</code></td><td>第 219–222 行把 <code>M1~M4</code> 翻译成 <code>MODE</code></td></tr>
+    <tr><td>旧车调的参数，换新固件后 PID 全归零</td><td>结构变了就整体重置</td><td>v5/v6/v7 各自迁移，只换该换的字段</td></tr>
+    <tr><td>发 <code>IMU</code> 打印一堆看不懂的数</td><td>忘了它还会报"朝上的轴"和"控制用航向"</td><td>看最后一行 <code>-&gt; 朝上的轴: Z+</code> 就知道模块装反没有</td></tr>
+  </table>
+  </div>
+
+  <div class="card flat">
+    <h3 style="margin-top:0" id="sec33">下一步</h3>
+    <p class="small">命令能改参数了，但参数改了以后"为什么这么调"还没讲。下一节 <a href="m-pid.html">PID 控制器</a>
+      拆开 <code>PID_Init</code> 那 60 行，看 <code>SKP/SKI/SFF</code> 三个数到底各自管什么。</p>
+  </div>
+
+  <div class="card flat">
+    <h3 style="margin-top:0" id="sec34">命令行速查（贴在车上那张纸）</h3>
+    <div class="table-wrap">
+    <table>
+      <tr><th>类别</th><th>命令</th></tr>
+      <tr><td>看</td><td><code>?</code> <code>GET</code> <code>STAT</code> <code>GRAY</code> <code>ODO</code> <code>IMU</code> <code>FIELD</code></td></tr>
+      <tr><td>跑</td><td><code>M1~M4</code> / <code>MODE:3</code> <code>GO</code> / <code>GO:3</code> <code>STOP</code> <code>SPD:100</code></td></tr>
+      <tr><td>调</td><td><code>LKP:0.03</code> <code>HKP:4</code> <code>VS:400</code> <code>DZ:9</code> <code>T1:2</code></td></tr>
+      <tr><td>存</td><td><code>SAVE</code> <code>LOAD</code> <code>DEF</code></td></tr>
+      <tr><td>曲线</td><td><code>TEL:1</code>（T 帧 10Hz）<code>TEL:2</code>（R 帧 8Hz）<code>TEL:0</code></td></tr>
+    </table>
+    </div>
+  </div>
+
+</div>
+</main>
+
+<!-- ==================== 代码源 ==================== -->
+<script type="text/plain" id="s-bad">
+/* 反面教材: 每加一个参数, 要改四处, 而且总有漏掉的一处 */
+if (!strcmp(name, "VS"))      { g_par.v_str = v; }
+else if (!strcmp(name, "LKP")) { g_par.lkp  = v; }
+else if (!strcmp(name, "PWM")) { g_par.pwm_lim = v; }
+/* ...再写 25 个 else if... */
+
+/* 而且 GET 要再列一遍: */
+BT_PutFloat(g_par.v_str, 3);
+BT_PutFloat(g_par.lkp, 4);
+BT_PutFloat(g_par.pwm_lim, 3);
+/* ...再列 25 遍... */
+
+/* SAVE 时如果忘了给新参数写默认值, 第一次上电它就是 0 */
+</script>
+
+<script type="text/plain" id="s-btinit">
+void BT_Init(void)
+{
+    GPIO_InitTypeDef  g = {0};
+    USART_InitTypeDef u = {0};
+    NVIC_InitTypeDef  n = {0};
+
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA, ENABLE);
+    RCC_APB1PeriphClockCmd(RCC_APB1Periph_USART2, ENABLE);
+
+    g.GPIO_Speed = GPIO_Speed_10MHz;
+    g.GPIO_Pin   = GPIO_Pin_2;  g.GPIO_Mode = GPIO_Mode_AF_PP;  GPIO_Init(GPIOA, &g);
+    g.GPIO_Pin   = GPIO_Pin_3;  g.GPIO_Mode = GPIO_Mode_IPU;    GPIO_Init(GPIOA, &g);
+
+    u.USART_BaudRate            = BT_BAUDRATE;
+    u.USART_WordLength          = USART_WordLength_8b;
+    u.USART_StopBits            = USART_StopBits_1;
+    u.USART_Parity              = USART_Parity_No;
+    u.USART_HardwareFlowControl = USART_HardwareFlowControl_None;
+    u.USART_Mode                = USART_Mode_Tx | USART_Mode_Rx;
+    USART_Init(USART2, &u);
+
+    USART_ITConfig(USART2, USART_IT_RXNE, ENABLE);
+
+    n.NVIC_IRQChannel                   = USART2_IRQn;
+    n.NVIC_IRQChannelPreemptionPriority = 1;     /* 和 TIM4 同级, 不嵌套 */
+    n.NVIC_IRQChannelSubPriority        = 1;
+    n.NVIC_IRQChannelCmd                = ENABLE;
+    NVIC_Init(&n);
+
+    USART_Cmd(USART2, ENABLE);
+}
+</script>
+
+<script type="text/plain" id="s-irq">
+void USART2_IRQHandler(void)
+{
+    if (USART_GetITStatus(USART2, USART_IT_RXNE) != RESET)
+    {
+        uint8_t c = (uint8_t)USART_ReceiveData(USART2);   /* 读 DATAR 同时清标志 */
+        uint16_t nh = (uint16_t)((s_rx_h + 1) % RX_SZ);
+        if (nh != s_rx_t) { s_rx[s_rx_h] = c; s_rx_h = nh; }
+    }
+    if (USART_GetITStatus(USART2, USART_IT_TXE) != RESET)
+    {
+        if (s_tx_t != s_tx_h)
+        {
+            USART_SendData(USART2, s_tx[s_tx_t]);
+            s_tx_t = (uint16_t)((s_tx_t + 1) % TX_SZ);
+        }
+        else
+        {
+            USART_ITConfig(USART2, USART_IT_TXE, DISABLE);
+        }
+    }
+    /* 溢出错误: 读一次 DATAR 清掉, 否则会一直进中断 */
+    if (USART_GetFlagStatus(USART2, USART_FLAG_ORE) != RESET)
+    {
+        (void)USART_ReceiveData(USART2);
+    }
+}
+</script>
+
+<script type="text/plain" id="s-flow">
+int BT_GetChar(void)
+{
+    uint8_t c;
+    if (s_rx_t == s_rx_h) return -1;
+    c = s_rx[s_rx_t];
+    s_rx_t = (uint16_t)((s_rx_t + 1) % RX_SZ);
+    return c;
+}
+
+uint16_t BT_TxFree(void)
+{
+    uint16_t used = (uint16_t)((s_tx_h + TX_SZ - s_tx_t) % TX_SZ);
+    return (uint16_t)(TX_SZ - 1 - used);
+}
+
+void BT_PutChar(char c)
+{
+    uint16_t nh = (uint16_t)((s_tx_h + 1) % TX_SZ);
+    if (nh == s_tx_t) return;                   /* 满了就丢, 不等 */
+    s_tx[s_tx_h] = (uint8_t)c;
+    s_tx_h = nh;
+    USART_ITConfig(USART2, USART_IT_TXE, ENABLE);
+}
+</script>
+
+<script type="text/plain" id="s-fmt">
+void BT_Puts(const char *s)
+{
+    while (*s) BT_PutChar(*s++);
+}
+
+void BT_PutInt(int32_t v)
+{
+    char buf[12];
+    int8_t i = 0;
+    uint32_t u;
+
+    if (v < 0) { BT_PutChar('-'); u = (uint32_t)(-v); }
+    else u = (uint32_t)v;
+    do { buf[i++] = (char)('0' + u % 10); u /= 10; } while (u && i < 11);
+    while (i > 0) BT_PutChar(buf[--i]);
+}
+
+void BT_PutFloat(float v, uint8_t dec)
+{
+    uint32_t scale = 1, frac;
+    int32_t  ip;
+    uint8_t  i;
+
+    if (!(v == v)) { BT_Puts("nan"); return; }
+    if (v < 0) { BT_PutChar('-'); v = -v; }
+    for (i = 0; i < dec; i++) scale *= 10;
+    v += 0.5f / (float)scale;                   /* 四舍五入 */
+    if (v > 2.0e9f) { BT_Puts("big"); return; }
+    ip = (int32_t)v;
+    BT_PutInt(ip);
+    if (dec == 0) return;
+    BT_PutChar('.');
+    frac = (uint32_t)((v - (float)ip) * (float)scale);
+    for (i = dec; i > 0; i--)
+    {
+        uint32_t d = scale / 10;
+        BT_PutChar((char)('0' + (frac / d) % 10));
+        scale = d;
+    }
+}
+</script>
+
+<script type="text/plain" id="s-shelltask">
+void Shell_Task(void)
+{
+    int c;
+    while ((c = BT_GetChar()) >= 0)
+    {
+        s_t_last_char = Sys_Millis();
+        if (c == '\r' || c == '\n' || c == ';' || c == '!')
+        {
+            s_line[s_len] = 0;
+            if (s_len) Exec(s_line);
+            s_len = 0;
+        }
+        else if (s_len < LINE_MAX - 1)
+        {
+            s_line[s_len++] = (char)c;
+        }
+    }
+    /* 有的 APP 不发换行: 停顿 30ms 当作一行结束 */
+    if (s_len && Sys_Millis() - s_t_last_char > 30)
+    {
+        s_line[s_len] = 0;
+        Exec(s_line);
+        s_len = 0;
+    }
+    ListTask();
+    GrayScanTask();
+    Telemetry();
+}
+</script>
+
+<script type="text/plain" id="s-parsefloat">
+static uint8_t ParseFloat(const char *s, float *out)
+{
+    float v = 0, frac = 0.1f;
+    uint8_t neg = 0, any = 0, dot = 0;
+
+    while (*s == ' ') s++;
+    if (*s == '-') { neg = 1; s++; } else if (*s == '+') s++;
+    for (; *s; s++)
+    {
+        if (*s >= '0' && *s <= '9')
+        {
+            any = 1;
+            if (!dot) v = v * 10 + (*s - '0');
+            else { v += (*s - '0') * frac; frac *= 0.1f; }
+        }
+        else if (*s == '.' && !dot) dot = 1;
+        else break;
+    }
+    if (!any) return 0;
+    *out = neg ? -v : v;
+    return 1;
+}
+</script>
+
+<script type="text/plain" id="s-exec1">
+static void Exec(char *line)
+{
+    char *name = line, *val = 0, *p;
+    float v = 0;
+    uint8_t has_v;
+    const ParamItem_t *it;
+
+    while (*name == ' ') name++;
+    if (!*name) return;
+
+    /* 拆 "名字:值" / "名字=值" / "名字 值", 名字转大写.
+     * 也认中文全角冒号 "：" (UTF-8 = EF BC 9A) 和全角等号 "＝" (EF BC 9D) */
+    for (p = name; *p; p++)
+    {
+        if ((uint8_t)p[0] == 0xEF && (uint8_t)p[1] == 0xBC &&
+            ((uint8_t)p[2] == 0x9A || (uint8_t)p[2] == 0x9D))
+        { *p = 0; val = p + 3; break; }
+        if (*p == ':' || *p == '=' || *p == ' ') { *p = 0; val = p + 1; break; }
+        if (*p >= 'a' && *p <= 'z') *p = (char)(*p - 32);
+    }
+    has_v = val ? ParseFloat(val, &v) : 0;
+</script>
+
+<script type="text/plain" id="s-exec2">
+    /* 兼容 "M3" 写法 */
+    if (name[0] == 'M' && name[1] >= '1' && name[1] <= '4' && name[2] == 0)
+    {
+        v = (float)(name[1] - '0'); has_v = 1; name = "MODE";
+    }
+</script>
+
+<script type="text/plain" id="s-exec3">
+    if (!strcmp(name, "GO") || !strcmp(name, "START"))
+    {
+        /* GO:3 = 选模式3并发车;  START:1 (平衡车旧工具的写法) 只表示发车, 不改模式 */
+        if (Busy()) return;
+        Control_Start((has_v && !strcmp(name, "GO")) ? (uint8_t)v : Control_GetMode());
+        return;
+    }
+    if (!strcmp(name, "STAT")) { Status(); return; }
+    if (!strcmp(name, "MODE"))
+    {
+        if (Busy()) return;
+        Control_SetMode((uint8_t)v);
+        BT_Puts("OK M"); BT_PutInt(Control_GetMode()); BT_Puts("\r\n");
+        Status();
+        return;
+    }
+    if (!strcmp(name, "CAL"))  { if (!Busy()) Control_CalStart(); return; }
+    if (!strcmp(name, "MT"))   { if (!Busy()) Control_MotorTest(has_v ? v : 30.0f); return; }
+    if (!strcmp(name, "SPIN")) { if (!Busy()) Control_SpinCal(has_v ? v : 30.0f); return; }
+    if (!strcmp(name, "SAVE"))
+    {
+        if (Busy()) return;
+        BT_Puts(Params_Save() ? "OK SAVED\r\n" : "ERR FLASH\r\n");
+        return;
+    }
+    if (!strcmp(name, "LOAD"))
+    {
+        if (Busy()) return;
+        BT_Puts(Params_Load() ? "OK LOADED\r\n" : "ERR 没有保存过\r\n");
+        return;
+    }
+    if (!strcmp(name, "DEF"))
+    {
+        if (Busy()) return;
+        Params_Default();
+        BT_Puts("OK 恢复默认 (未保存)\r\n");
+        return;
+    }
+    if (!strcmp(name, "TEL"))
+    {
+        /* TEL:0 关 / TEL:1 T 帧 10Hz (曲线) / TEL:2 R 帧 8Hz (FR 解算 + 上位机调参) */
+        uint8_t m = has_v ? (uint8_t)v : 1;
+        if (!has_v || v == 0 || v == 1 || v == 2) { s_tel = m; s_t_tel = 0; }
+        else { BT_Puts("ERR TEL:0/1/2\r\n"); return; }
+        BT_Puts("OK TEL:"); BT_PutInt(s_tel); BT_Puts("\r\n");
+        return;
+    }
+</script>
+
+<script type="text/plain" id="s-busy">
+static uint8_t Busy(void)
+{
+    uint8_t st = Control_State();
+    if (st == ST_RUN || st == ST_ARM || st == ST_CAL || st == ST_TEST || st == ST_SPIN)
+    {
+        BT_Puts("ERR 运行中, 先 STOP\r\n");
+        return 1;
+    }
+    return 0;
+}
+</script>
+
+<script type="text/plain" id="s-exec4">
+    /*---------- 别名 ----------*/
+    if (!strcmp(name, "KP"))  name = "LKP";
+    if (!strcmp(name, "KD"))  name = "LKD";
+    if (!strcmp(name, "TKP")) name = "HKP";
+    if (!strcmp(name, "TKD")) name = "HKD";
+    if (!strcmp(name, "V"))   name = "VS";
+    if (!strcmp(name, "DZ"))
+    {
+        if (!has_v) { BT_Puts("ERR 缺数值\r\n"); return; }
+        Params_Set(Params_Find("DZL"), v);
+        Params_Set(Params_Find("DZR"), v);
+        PrintParam(Params_Find("DZL"));
+        PrintParam(Params_Find("DZR"));
+        return;
+    }
+
+    /*---------- 参数表 ----------*/
+    it = Params_Find(name);
+    if (it)
+    {
+        if (has_v)
+        {
+            float real = Params_Set(it, v);
+            BT_Puts("OK ");
+            if (real != v) BT_Puts("(已夹到范围内) ");
+        }
+        PrintParam(it);
+        return;
+    }
+
+    BT_Puts("ERR 未知命令: ");
+    BT_Puts(name);
+    BT_Puts("  (发 ? 看帮助)\r\n");
+}
+</script>
+
+<script type="text/plain" id="s-tab">
+static const ParamItem_t s_tab[] = {
+    { "VS",   &g_par.v_str,   50,  V_ABS_MAX, "直线速度 mm/s" },
+    { "VA",   &g_par.v_arc,   50,  V_ABS_MAX, "圆弧速度 mm/s" },
+    { "VP",   &g_par.v_appr,  50,  600,  "进弧减速 mm/s" },
+    { "LKP",  &g_par.lkp,     0,   0.5f, "循线P rad/s/mm" },
+    { "LKD",  &g_par.lkd,     0,   0.05f,"循线D" },
+    { "AFF",  &g_par.arc_ff,  0,   2.0f, "弧曲率前馈" },
+    { "HKP",  &g_par.hkp,     0,   30,   "航向P 1/s" },
+    { "HKD",  &g_par.hkd,     0,   3,    "航向D" },
+    { "LOS",  &g_par.los,     30,  600,  "前视距离 mm" },
+    { "SKP",  &g_par.skp,     0,   1,    "速度P %/(mm/s)" },
+    { "SKI",  &g_par.ski,     0,   10,   "速度I %/mm" },
+    { "SFF",  &g_par.sff,     0,   0.2f, "速度前馈 %/(mm/s)" },
+    { "PWM",  &g_par.pwm_lim, 10,  PWM_LIMIT_CEIL, "PWM上限 %" },
+    { "DZL",  &g_par.dead_l,  0,   DEAD_MAX, "左死区 %" },
+    { "DZR",  &g_par.dead_r,  0,   DEAD_MAX, "右死区 %" },
+    { "SLEW", &g_par.slew,    0.5f,20,   "PWM斜率 %/10ms" },
+    { "WD",   &g_par.wheel_d, 20,  200,  "轮径 mm" },
+    { "PIT",  &g_par.pitch,   3,   30,   "灰度间距 mm" },
+    { "AHD",  &g_par.ahead,   0,   300,  "灰度前伸 mm" },
+    { "FW",   &g_par.field_w, 300, 3000, "AB长 mm" },
+    { "FR",   &g_par.field_r, 100, 1000, "弧半径 mm" },
+    { "LAPS", &g_par.laps,    1,   9,    "题4圈数" },
+    { "AIM",  &g_par.aim,     0,   150,  "终点内收 mm" },
+    { "YSN",  &g_par.yaw_snap,0,   1,    "出弧航向校正比例" },
+    { "GDM",  &g_par.guide,   0,   1,    "直线导航 0=锁航向 1=LOS" },
+    { "T1",   &g_par.trim1,  -15,  15,   "第1条直线航向微调 度" },
+    { "T2",   &g_par.trim2,  -15,  15,   "第2条直线航向微调 度" },
+    { "LT",   &g_par.trim_lap,-5,  5,    "题4每圈追加微调 度" },
+};
+#define TAB_N  (sizeof(s_tab) / sizeof(s_tab[0]))
+</script>
+
+<script type="text/plain" id="s-sanitize">
+void Params_Sanitize(void)
+{
+    uint8_t i;
+    for (i = 0; i < TAB_N; i++)
+    {
+        float v = *s_tab[i].val;
+        if (!(v == v)) v = s_tab[i].min;           /* NaN */
+        if (v < s_tab[i].min) v = s_tab[i].min;
+        if (v > s_tab[i].max) v = s_tab[i].max;
+        *s_tab[i].val = v;
+    }
+    for (i = 0; i < GRAY_N; i++)
+    {
+        if (g_par.white[i] > 4095 || g_par.black[i] >= g_par.white[i] ||
+            (g_par.white[i] - g_par.black[i]) < 50)
+        {
+            g_par.white[i] = s_white[i];
+            g_par.black[i] = s_black[i];
+        }
+    }
+}
+</script>
+
+<script type="text/plain" id="s-list">
+static void PrintParam(const ParamItem_t *it)
+{
+    BT_Puts(it->name);
+    BT_PutChar(':');
+    BT_PutFloat(*it->val, (*it->val != 0 && (*it->val < 0.1f && *it->val > -0.1f)) ? 4 : 3);
+    BT_Puts("  ");
+    BT_Puts(it->note);
+    BT_Puts("\r\n");
+}
+
+static void Help(void)
+{
+    BT_Puts("== 嘻哈队 循迹小车 CH32V203 ==\r\n"
+            "GO/STOP  M1~M4  CAL  SAVE LOAD DEF\r\n"
+            "GET 参数表  TEL:1 曲线  SPD:100 速度档%  STAT 状态\r\n"
+            "ODO 编码器  ZERO 清零  IMU  GRAY  MT:30 电机测试(架空)  FIELD 场地尺寸\r\n"
+            "GSCAN:1 start gray scan / GSCAN:0 stop (5Hz, 120s max)\r\n"
+            "GWB:1,431,138 set CH1 white/black in RAM; GRAY readback\r\n"
+            "改参数: LKP:0.03  HKP:4  VS:400 ...\r\n");
+}
+
+/* 9600 波特率每秒只能发 ~960 字节, 一次全塞进发送缓冲会被截断.
+ * 改成分批: 每次 Shell_Task 只在缓冲有空间时发一行, 发完为止; 期间暂停曲线回传 */
+static void ListParams(void) { s_list = 0; }
+
+static void ListTask(void)
+{
+    if (s_list == 0xFF) return;
+    while (s_list < Params_Count() && BT_TxFree() > 80) PrintParam(Params_Item(s_list++));
+    if (s_list >= Params_Count() && BT_TxFree() > 20) { BT_Puts("GET END\r\n"); s_list = 0xFF; }
+}
+</script>
+
+<script type="text/plain" id="s-sum">
+static uint32_t CheckSumLen(const void *p, uint32_t bytes)
+{
+    const uint32_t *w = (const uint32_t *)p;
+    uint32_t n = bytes / 4;
+    uint32_t s = 0x12345678UL, i;
+    for (i = 0; i < n; i++) s = (s ^ w[i]) * 16777619UL + i;
+    return s;
+}
+
+static uint32_t CheckSum(const Params_t *p) { return CheckSumLen(p, sizeof(Params_t) - 4); }
+</script>
+
+<script type="text/plain" id="s-save">
+uint8_t Params_Save(void)
+{
+    const uint32_t *w;
+    uint32_t i, n;
+    FLASH_Status st;
+
+    Params_Sanitize();
+    g_par.magic   = PAR_MAGIC;
+    g_par.version = PAR_VERSION;
+    g_par.sum     = CheckSum(&g_par);
+
+    w = (const uint32_t *)&g_par;
+    n = sizeof(Params_t) / 4;
+
+    FLASH_Unlock();
+    st = FLASH_ErasePage(PAR_ADDR);
+    for (i = 0; i < n && st == FLASH_COMPLETE; i++)
+    {
+        st = FLASH_ProgramWord(PAR_ADDR + i * 4, w[i]);
+    }
+    FLASH_Lock();
+
+    if (st != FLASH_COMPLETE) return 0;
+    return memcmp((const void *)PAR_ADDR, &g_par, sizeof(Params_t)) == 0;
+}
+</script>
+
+<script type="text/plain" id="s-load">
+uint8_t Params_Load(void)
+{
+    const Params_t *f = (const Params_t *)PAR_ADDR;
+
+    /* v5 lacks four trailing floats. Keep tuning, replace obsolete field calibration. */
+    if (f->magic == PAR_MAGIC && f->version == 5UL &&
+        *(const uint32_t *)(PAR_ADDR + PAR_V5_SIZE - 4) == CheckSumLen(f, PAR_V5_SIZE - 4))
+    {
+        memcpy(&g_par, f, PAR_V5_SIZE - 4);
+        g_par.version  = PAR_VERSION;
+        g_par.guide    = DEF_GUIDE_MODE;
+        g_par.trim1    = 0;
+        g_par.trim2    = 0;
+        g_par.trim_lap = 0;
+        RestoreFieldCalibration();
+        Params_Sanitize();
+        return 3;
+    }
+    if (f->magic == PAR_MAGIC && f->version == 6UL && f->sum == CheckSum(f))
+    {
+        memcpy(&g_par, f, sizeof(Params_t));
+        g_par.version = PAR_VERSION;
+        RestoreFieldCalibration();
+        Params_Sanitize();
+        return 3;
+    }
+    /* v7: 结构完全相同. 保留所有调参, 但场地 FR 换成 22:25 题3 通过时的 360, 灰度恢复实测值 */
+    if (f->magic == PAR_MAGIC && f->version == 7UL && f->sum == CheckSum(f))
+    {
+        memcpy(&g_par, f, sizeof(Params_t));
+        g_par.version = PAR_VERSION;
+        g_par.field_r = DEF_FIELD_R_MM;
+        RestoreFieldCalibration();
+        Params_Sanitize();
+        return 3;
+    }
+    if (f->magic != PAR_MAGIC || f->version != PAR_VERSION) return 0;
+    if (f->sum != CheckSum(f)) return 0;
+    memcpy(&g_par, f, sizeof(Params_t));
+    Params_Sanitize();
+    return 1;
+}
+</script>
+
+<script type="text/plain" id="s-tel">
+static void TelemetryR(void)
+{
+    const Pose_t *ps = Pose_Get();
+    if (BT_TxFree() < 110) return;              /* 一帧约 70 字节, 发不过来就跳过 */
+    BT_Puts("R:");
+    BT_PutInt((int32_t)Sys_Millis());             BT_PutChar(',');
+    BT_PutInt(Control_State());                   BT_PutChar(',');
+    BT_PutInt(Control_GetMode());                 BT_PutChar(',');
+    BT_PutInt(Track_SegIndex());                  BT_PutChar(',');
+    BT_PutInt(Track_Lap());                       BT_PutChar(',');
+    BT_PutInt(Control_Steer());                   BT_PutChar(',');
+    BT_PutInt((int32_t)ps->dist);                 BT_PutChar(',');
+    BT_PutInt((int32_t)(ps->yaw * 5729.578f));    BT_PutChar(',');
+    BT_PutInt(Encoder_GetTotalL());               BT_PutChar(',');
+    BT_PutInt(Encoder_GetTotalR());               BT_PutChar(',');
+    BT_PutInt((int32_t)(Gray_Pos() * 10.0f));     BT_PutChar(',');
+    BT_PutInt(Gray_OnLine());                     BT_PutChar(',');
+    BT_PutInt(Gray_AllWhite());                   BT_PutChar(',');
+    BT_PutInt((int32_t)Control_VL());             BT_PutChar(',');
+    BT_PutInt((int32_t)Control_VR());
+    BT_Puts("\r\n");
+}
+
+static void Telemetry(void)
+{
+    if (!s_tel || s_gscan || s_list != 0xFF) return;
+    if (s_tel == 2)
+    {
+        if (Sys_Millis() - s_t_tel < 125) return;
+        s_t_tel = Sys_Millis();
+        TelemetryR();
+        return;
+    }
+    if (Sys_Millis() - s_t_tel < 100) return;
+    if (BT_TxFree() < 80) return;               /* 蓝牙发不过来就跳过这一帧 */
+    s_t_tel = Sys_Millis();
+    BT_Puts("T:");
+    BT_PutInt((int32_t)Control_VL()); BT_PutChar(',');
+    BT_PutInt((int32_t)Control_VR()); BT_PutChar(',');
+    BT_PutInt((int32_t)Control_TL()); BT_PutChar(',');
+    BT_PutInt((int32_t)Control_TR()); BT_PutChar(',');
+    BT_PutInt((int32_t)Gray_Pos());   BT_PutChar(',');
+    BT_PutInt((int32_t)(F_Wrap(Pose_Get()->yaw) * 57.29578f)); BT_PutChar(',');
+    BT_PutInt((int32_t)Motor_GetOutL()); BT_PutChar(',');
+    BT_PutInt((int32_t)Motor_GetOutR());
+    BT_Puts("\r\n");
+    {   /* 每 5 帧带一次状态行, 上位机靠它刷新模式/用时/圈数 */
+        static uint8_t n = 0;
+        if (++n >= 5) { n = 0; Status(); }
+    }
+}
+</script>
+
+<script type="text/plain" id="s-ex">
+/* 练习: 只填 TODO, 其余别改 */
+
+#define RX_SZ  128
+#define TX_SZ  512
+static volatile uint8_t  s_rx[RX_SZ], s_tx[TX_SZ];
+static volatile uint16_t s_rx_h, s_rx_t, s_tx_h, s_tx_t;
+
+/* TODO 1: 送入队 (中断里调用): 满了就丢, 不等待 */
+static void RxPush(uint8_t c)
+{
+}
+
+/* TODO 2: 算"发送缓冲还能塞多少字节" (注意要留一格判满) */
+uint16_t BT_TxFree(void)
+{
+    return 0;
+}
+
+/* TODO 3: 把字节放进发送缓冲并打开 TXE 中断 */
+void BT_PutChar(char c)
+{
+}
+
+/* TODO 4: 从 Flash 读参数前的有效性判断, 返回 1 = 可以用 */
+uint8_t Params_Valid(const Params_t *f)
+{
+    return 0;
+}
+</script>
+
+<script type="text/plain" id="s-ex-ans">
+/* TODO 1 */
+static void RxPush(uint8_t c)
+{
+    uint16_t nh = (uint16_t)((s_rx_h + 1) % RX_SZ);
+    if (nh == s_rx_t) return;            /* 满: 丢掉这个字节, 绝不等待 */
+    s_rx[s_rx_h] = c;
+    s_rx_h = nh;
+}
+
+/* TODO 2 */
+uint16_t BT_TxFree(void)
+{
+    uint16_t used = (uint16_t)((s_tx_h + TX_SZ - s_tx_t) % TX_SZ);
+    return (uint16_t)(TX_SZ - 1 - used);   /* 留一格, 否则分不清空和满 */
+}
+
+/* TODO 3 */
+void BT_PutChar(char c)
+{
+    uint16_t nh = (uint16_t)((s_tx_h + 1) % TX_SZ);
+    if (nh == s_tx_t) return;            /* 满了就丢 */
+    s_tx[s_tx_h] = (uint8_t)c;
+    s_tx_h = nh;
+    USART_ITConfig(USART2, USART_IT_TXE, ENABLE);
+}
+
+/* TODO 4 */
+uint8_t Params_Valid(const Params_t *f)
+{
+    /* 不能写 if (f->magic == 0xFFFFFFFF) —— CH32V203 擦除后是 0xE339 花样 */
+    if (f->magic != PAR_MAGIC)          return 0;
+    if (f->version != PAR_VERSION)      return 0;
+    if (f->sum != CheckSum(f))          return 0;
+    return 1;
+}
+</script>
+
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  var $ = Site.$;
+
+  /* ============ 1. BRR 计算器 ============ */
+  var BAUDS = [2400, 4800, 9600, 19200, 38400, 57600, 115200];
+
+  function calcBrr(){
+    var f = (+$('#pclk').value) * 1e6;
+    var b = BAUDS[+$('#bidx').value];
+    var div = f / (16 * b);
+    var mant = Math.floor(div);
+    var frac = Math.round((div - mant) * 16);
+    if (frac === 16) { mant += 1; frac = 0; }
+    var brr = mant * 16 + frac;
+    var real = f / (16 * (mant + frac / 16));
+    var eps  = (real - b) / b * 100;
+    var drift = Math.abs(eps) * 9.5;
+    var ok = Math.abs(eps) < 0.5 ? '完美（误差可忽略）'
+           : (Math.abs(eps) < 2 ? '可用' : '不可用：帧尾采样会漂出位窗口');
+
+    var hex = brr.toString(16).toUpperCase();
+    while (hex.length < 4) hex = '0' + hex;
+
+    $('#brrOut').innerHTML =
+      '<span class="k">PCLK1</span> = ' + (f/1e6).toFixed(0) + ' MHz    <span class="k">目标</span> = ' + b + ' 8N1\n' +
+      '<span class="k">USARTDIV</span> = ' + f.toFixed(0) + ' / (16 × ' + b + ') = <b>' + div.toFixed(4) + '</b>\n' +
+      '<span class="k">整数部分</span> = ' + mant + ' = 0x' + mant.toString(16).toUpperCase() +
+      '    <span class="k">小数部分</span> = ' + (frac/16).toFixed(4) + ' × 16 = ' + frac + '\n' +
+      '<span class="k">BRR</span> = (' + mant + ' &lt;&lt; 4) | ' + frac + ' = 0x' + hex +
+      ' = <b>' + brr + '</b>\n' +
+      '<span class="k">实际波特率</span> = ' + real.toFixed(1) + '    <span class="k">误差</span> = ' +
+      (eps === 0 ? '0.000 %' : eps.toFixed(3) + ' %') + '\n' +
+      '<span class="k">帧尾漂移</span> = 9.5 × |误差| = ' + drift.toFixed(2) + ' % 个位宽  →  <b>' + ok + '</b>';
+  }
+  Site.on('pclk', calcBrr);
+  Site.on('bidx', calcBrr);
+
+  /* ============ 2. 命令解析演示器 ============ */
+  /* 参数表: 名字, min, max, 说明, params.c 行号 —— 和 s_tab 一一对应 */
+  var TAB = [
+    ['VS',50,900,'直线速度 mm/s',32],
+    ['VA',50,900,'圆弧速度 mm/s',33],
+    ['VP',50,600,'进弧减速 mm/s',34],
+    ['LKP',0,0.5,'循线P rad/s/mm',35],
+    ['LKD',0,0.05,'循线D',36],
+    ['AFF',0,2,'弧曲率前馈',37],
+    ['HKP',0,30,'航向P 1/s',38],
+    ['HKD',0,3,'航向D',39],
+    ['LOS',30,600,'前视距离 mm',40],
+    ['SKP',0,1,'速度P %/(mm/s)',41],
+    ['SKI',0,10,'速度I %/mm',42],
+    ['SFF',0,0.2,'速度前馈 %/(mm/s)',43],
+    ['PWM',10,95,'PWM上限 %',44],
+    ['DZL',0,30,'左死区 %',45],
+    ['DZR',0,30,'右死区 %',46],
+    ['SLEW',0.5,20,'PWM斜率 %/10ms',47],
+    ['WD',20,200,'轮径 mm',48],
+    ['PIT',3,30,'灰度间距 mm',49],
+    ['AHD',0,300,'灰度前伸 mm',50],
+    ['FW',300,3000,'AB长 mm',51],
+    ['FR',100,1000,'弧半径 mm',52],
+    ['LAPS',1,9,'题4圈数',53],
+    ['AIM',0,150,'终点内收 mm',54],
+    ['YSN',0,1,'出弧航向校正比例',55],
+    ['GDM',0,1,'直线导航 0=锁航向 1=LOS',56],
+    ['T1',-15,15,'第1条直线航向微调 度',57],
+    ['T2',-15,15,'第2条直线航向微调 度',58],
+    ['LT',-5,5,'题4每圈追加微调 度',59]
+  ];
+  var TM = {};
+  TAB.forEach(function(t){ TM[t[0]] = t; });
+
+  var ALIAS = { 'KP':'LKP', 'KD':'LKD', 'TKP':'HKP', 'TKD':'HKD', 'V':'VS' };
+
+  /* 固定命令分支: 动作 / 是否先过 Busy / 典型回包 */
+  var FIX = {
+    '?':      { a:'Help() 打 6 行帮助',            b:0, r:'== 嘻哈队 循迹小车 CH32V203 ==' },
+    'HELP':   { a:'Help() 打 6 行帮助',            b:0, r:'== 嘻哈队 循迹小车 CH32V203 ==' },
+    'GET':    { a:'ListParams() 置 s_list=0，返回后由 ListTask 分批发', b:0, r:'VS:400.000  直线速度 mm/s …  GET END' },
+    'STOP':   { a:'GrayScanStop() + Control_Stop()', b:0, r:'OK STOP（运行中会先走 Fault 断 STBY）' },
+    'X':      { a:'同 STOP',                        b:0, r:'OK STOP' },
+    'STAT':   { a:'Status() 打一帧 S',              b:0, r:'S:0,3,12345,1,2,3,0,80' },
+    'GRAY':   { a:'PrintGray() 打 raw / blk / W-B / pos', b:0, r:'raw: 431 1081 … pos=1.2mm on=3' },
+    'FIELD':  { a:'用 FW/FR 算对角线、夹角、弧长',   b:0, r:'场地: FW=1000 FR=360 …' },
+    'ODO':    { a:'读编码器累计计数与里程',          b:0, r:'cnt L=7401 R=7496  距离 L=… mm' },
+    'ZERO':   { a:'Encoder_ClearTotal()',            b:0, r:'OK' },
+    'IMU':    { a:'打 who / 航向轴 / 三轴转角 / 重力 / 朝上的轴', b:0, r:'MPU6050 OK who=0x68 …' },
+    'SPD':    { a:'Control_SetSpeedPct() 后回显',    b:0, r:'SPD:100%' },
+    'TEL':    { a:'切遥测：0 关 / 1 T帧10Hz / 2 R帧8Hz', b:0, r:'OK TEL:1' },
+    'GWB':    { a:'写 RAM 里的灰度白/黑校准（不落 Flash）', b:1, r:'OK GWB:1,431,138 RAM' },
+    'GSCAN':  { a:'5Hz 回传 8 路原始值，最长 120s',  b:1, r:'GSCAN BEGIN 5Hz raw1..8 blk1..8 on' },
+    'GO':     { a:'Control_Start(带值就用值，否则用当前模式)', b:1, r:'ARM M3 1s, 别碰车 (标定陀螺零偏)' },
+    'START':  { a:'Control_Start(当前模式)，忽略值', b:1, r:'ARM M3 1s, 别碰车 (标定陀螺零偏)' },
+    'MODE':   { a:'Control_SetMode() 后回显 + S 帧', b:1, r:'OK M3' },
+    'CAL':    { a:'Control_CalStart() 灰度校准 4s',  b:1, r:'CAL 开始，扫白底和黑线' },
+    'MT':     { a:'Control_MotorTest() 开环 1.5s（架空）', b:1, r:'MT 30% 1.5s, 车要架空!' },
+    'SPIN':   { a:'Control_SpinCal() 自动测轮距',    b:1, r:'SPIN 测轮距: 车放地上…' },
+    'SAVE':   { a:'Params_Save() 写 Flash 最后一页', b:1, r:'OK SAVED / ERR FLASH' },
+    'LOAD':   { a:'Params_Load() 读 Flash',          b:1, r:'OK LOADED / ERR 没有保存过' },
+    'DEF':    { a:'Params_Default() 恢复默认（不落盘）', b:1, r:'OK 恢复默认 (未保存)' }
+  };
+
+  var BUSY_SET = { 'RUN':1, 'ARM':1, 'CAL':1, 'TEST':1, 'SPIN':1 };
+  var state = 'IDLE';
+  var STATE_CN = { IDLE:'空闲 (ST_IDLE)', RUN:'运行中 (ST_RUN)', ARM:'倒计时 (ST_ARM)',
+                   CAL:'校准 (ST_CAL)', TEST:'电机测试 (ST_TEST)', SPIN:'测轮距 (ST_SPIN)' };
+
+  function upper(s){ return s.replace(/[a-z]/g, function(c){ return c.toUpperCase(); }); }
+  function num(v){
+    if (typeof v !== 'number' || !isFinite(v)) return 'nan';
+    var s = v.toFixed(4).replace(/\.?0+$/, '');
+    return s === '-0' ? '0' : s;
+  }
+  function pad(s){
+    var w = 0, i;
+    for (i = 0; i < s.length; i++) w += (s.charCodeAt(i) > 0x2E7F) ? 2 : 1;
+    while (w < 10){ s += ' '; w++; }
+    return s;
+  }
+  function row(k, v){ return '<span class="k">' + pad(k) + '</span>' + v; }
+
+  /* 按 shell.c 第 208–215 行的逻辑拆名字/值 */
+  function splitLine(s){
+    var i = 0;
+    while (s.charAt(i) === ' ') i++;
+    for (var p = i; p < s.length; p++){
+      var ch = s.charAt(p);
+      if (ch === '：' || ch === '＝'){
+        return { name:s.slice(i,p), val:s.slice(p+1),
+                 sep:'全角 ' + ch + '（UTF-8 EF BC ' + (ch === '：' ? '9A' : '9D') + '，值从 p+3 开始）' };
+      }
+      if (ch === ':' || ch === '=' || ch === ' '){
+        return { name:s.slice(i,p), val:s.slice(p+1),
+                 sep:'ASCII ' + (ch === ' ' ? '空格' : "'" + ch + "'") + '，值从 p+1 开始' };
+      }
+    }
+    return { name:s.slice(i), val:null, sep:'没找到分隔符 → 整行都是名字' };
+  }
+
+  /* 按 shell.c 第 33–54 行的逻辑解析浮点 */
+  function cFloat(s){
+    var i = 0;
+    while (s.charAt(i) === ' ') i++;
+    var neg = false;
+    if (s.charAt(i) === '-'){ neg = true; i++; }
+    else if (s.charAt(i) === '+') i++;
+    var v = 0, frac = 0.1, any = false, dot = false, used = '', stop = '';
+    for (; i < s.length; i++){
+      var c = s.charAt(i);
+      if (c >= '0' && c <= '9'){
+        any = true; used += c;
+        if (!dot) v = v * 10 + (c.charCodeAt(0) - 48);
+        else { v += (c.charCodeAt(0) - 48) * frac; frac *= 0.1; }
+      }
+      else if (c === '.' && !dot){ dot = true; used += '.'; }
+      else { stop = s.slice(i); break; }
+    }
+    if (!any) return null;
+    return { v: neg ? -v : v, used: (neg ? '-' : '') + used, rest: stop };
+  }
+
+  /* 固定命令的"带值"版本: 按真实代码里的夹限幅/判断写回包 */
+  function fixReply(up, hasV, v, dflt){
+    var i = Math.round(v);
+    if (up === 'MODE'){
+      return (i >= 1 && i <= 4) ? 'OK M' + i + '\n' + '          S:0,' + i + ',0,0,2,0,0,80' : 'OK M(模式不变, 只接受 1~4)';
+    }
+    if (up === 'GO'){
+      if (!hasV) return 'ARM M(当前模式) 1s, 别碰车 (标定陀螺零偏)';
+      return (i >= 1 && i <= 4) ? 'ARM M' + i + ' 1s, 别碰车 (标定陀螺零偏)'
+                                : 'ARM M(越界不改模式) 1s, 别碰车 (标定陀螺零偏)';
+    }
+    if (up === 'START') return 'ARM M(当前模式) 1s, 别碰车 (标定陀螺零偏)';
+    if (up === 'SPD'){
+      if (!hasV) return 'SPD:(当前档)%  —— 只回显, 不改';
+      return 'SPD:' + Math.min(160, Math.max(20, i)) + '%' + (i === Math.min(160, Math.max(20, i)) ? '' : '（夹到 20~160）');
+    }
+    if (up === 'TEL'){
+      if (!hasV) return 'OK TEL:1';
+      return (i >= 0 && i <= 2) ? 'OK TEL:' + i : 'ERR TEL:0/1/2';
+    }
+    if (up === 'MT'){
+      var p = Math.min(40, Math.max(0, hasV ? i : 30));
+      return 'MT ' + p + '% 1.5s, 车要架空!' + (hasV && i !== p ? '（夹到 0~40）' : '');
+    }
+    if (up === 'SPIN'){
+      var sp2 = Math.min(40, Math.max(20, hasV ? i : 30));
+      return 'SPIN 测轮距: 车放地上, 周围留 60cm…（PWM ' + sp2 + '%）';
+    }
+    if (up === 'GSCAN'){
+      return (hasV && i === 0) ? 'OK GSCAN:0' : 'GSCAN BEGIN 5Hz raw1..8 blk1..8 on';
+    }
+    return dflt;
+  }
+
+  function render(){
+    var raw = $('#cmdIn').value.replace(/^\s+|\s+$/g, '');
+    if (!raw){ $('#cmdOut').innerHTML = '<span class="k">输入为空</span>：Exec() 第 204 行直接 return，什么都不做。'; return; }
+
+    var sp = splitLine(raw);
+    var up = upper(sp.name);
+    var notes = [];
+    var hasV = false, v = 0, pf = null, mCompat = false;
+
+    if (sp.val !== null){
+      pf = cFloat(sp.val);
+      if (pf){ hasV = true; v = pf.v; }
+    }
+
+    var lines = [];
+    lines.push(row('输入', raw));
+    lines.push(row('拆解', 'name="' + up + '"' + (sp.val !== null ? '   val="' + sp.val + '"' : '') + '   分隔符=' + sp.sep));
+    if (sp.name !== up) notes.push('名字转大写：' + sp.name + ' → ' + up);
+
+    /* M1~M4 */
+    if (/^M[1-4]$/.test(up)){
+      v = +up.charAt(1); hasV = true; mCompat = true; pf = { v: v };
+      notes.push('M1~M4 兼容写法 → 改写 name="MODE"、v=' + v + '（第 219–222 行）');
+      up = 'MODE';
+    }
+
+    /* 别名 */
+    if (ALIAS[up]){ notes.push('别名 ' + up + ' → ' + ALIAS[up] + '（第 395–399 行）'); up = ALIAS[up]; }
+
+    /* 值 */
+    if (mCompat){
+      lines.push(row('带值', '原本没有值 → <b>兼容分支强制 has_v=1, v=' + num(v) + '</b>'));
+    } else if (hasV){
+      lines.push(row('带值', '是 → ' + num(v) +
+        (pf && pf.rest ? '    （ParseFloat 读到 "' + pf.rest + '" 就停了，后面丢弃）' : '') +
+        (pf && !pf.rest ? '    （整串都是数字）' : '')));
+    } else {
+      lines.push(row('带值', sp.val === null ? '否（没有分隔符 → has_v=0）' :
+        (sp.val === '' ? '否（分隔符后面是空的，ParseFloat 返回 0）' :
+         '否（"' + sp.val + '" 里一个数字都没有，ParseFloat 返回 0）')));
+    }
+
+    /* 分支 */
+    var isDz = (up === 'DZ');
+    var hit = TM[up];
+
+    if (FIX[up]){
+      var f = FIX[up];
+      lines.push(row('命中', '固定命令分支 <b>' + up + '</b> → ' + f.a));
+      var blocked = f.b && BUSY_SET[state];
+      lines.push(row('Busy', f.b
+        ? (blocked ? '该分支会调 Busy()，当前 状态=' + STATE_CN[state] + ' → <b>拦下</b>'
+                   : '该分支会调 Busy()，当前 状态=' + STATE_CN[state] + ' → 放行')
+        : '该分支不调 Busy()，任何状态下都执行'));
+      if (blocked){
+        lines.push(row('动作', '只回 <b>"ERR 运行中, 先 STOP"</b>，什么都不改'));
+      } else {
+        lines.push(row('动作', fixReply(up, hasV, v, f.r)));
+      }
+    } else if (isDz){
+      lines.push(row('命中', '别名分支 <b>DZ</b>（第 400–408 行）→ 一次改 DZL 和 DZR'));
+      if (!hasV){
+        lines.push(row('Busy', '不涉及'));
+        lines.push(row('动作', '回 <b>"ERR 缺数值"</b>'));
+      } else {
+        var cz = Math.min(30, Math.max(0, v));
+        lines.push(row('Busy', '不涉及（纯改内存）'));
+        lines.push(row('动作', 'DZL = DZR = <b>' + num(cz) + '</b>' + (cz !== v ? '（从 ' + num(v) + ' 夹到 [0,30]）' : '') + '，并回显两行'));
+      }
+    } else if (hit){
+      var it = { n:hit[0], min:hit[1], max:hit[2], note:hit[3], line:hit[4] };
+      lines.push(row('命中', '参数表 <b>' + it.n + '</b>，params.c 第 ' + it.line + ' 行，范围 [' + num(it.min) + ', ' + num(it.max) + ']'));
+      if (hasV){
+        var c = Math.min(it.max, Math.max(it.min, v));
+        var clamped = (Math.abs(c - v) > 1e-6);
+        lines.push(row('Busy', '不涉及（纯改内存，运行中也能改）'));
+        lines.push(row('动作', 'Params_Set() → <b>' + num(c) + '</b>' +
+          (clamped ? '（从 ' + num(v) + ' 夹到范围内）' : '（在范围内，原样写入）') +
+          '\n' + pad('') + '回包：<b>"OK ' + (clamped ? '(已夹到范围内) ' : '') + it.n + ':' +
+          c.toFixed(3) + '  ' + it.note + '"</b>'));
+      } else {
+        lines.push(row('Busy', '不涉及'));
+        lines.push(row('动作', '只打当前值，不改：<b>"' + it.n + ':…  ' + it.note + '"</b>'));
+      }
+    } else {
+      lines.push(row('命中', '哪个都没命中：不是固定命令、不是别名、参数表里也没有 <b>' + up + '</b>'));
+      lines.push(row('Busy', '不涉及'));
+      lines.push(row('动作', '回 <b>"ERR 未知命令: ' + up + '  (发 ? 看帮助)"</b>'));
+    }
+
+    if (notes.length) lines.push(row('补充', notes.join('\n' + pad(''))));
+
+    $('#cmdOut').innerHTML = lines.join('\n');
+  }
+
+  $('#cmdIn').addEventListener('input', render);
+
+  var btns = document.querySelectorAll('[data-cmd]');
+  for (var i = 0; i < btns.length; i++){
+    btns[i].addEventListener('click', function(){
+      $('#cmdIn').value = this.getAttribute('data-cmd');
+      render();
+    });
+  }
+
+  function setState(s){
+    state = s;
+    $('#stIdle').className = 'btn' + (s === 'IDLE' ? ' primary' : '');
+    $('#stRun').className  = 'btn' + (s === 'RUN'  ? ' primary' : '');
+    render();
+  }
+  $('#stIdle').addEventListener('click', function(){ setState('IDLE'); });
+  $('#stRun').addEventListener('click', function(){ setState('RUN'); });
+
+  render();
+  calcBrr();
+})();
+</script>
+</body>
+</html>
